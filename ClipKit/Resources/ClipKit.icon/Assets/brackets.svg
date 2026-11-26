@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 入点 / 出点：把尖峰框出来 -->
+  <path d="M414 272 H326 V752 H414" fill="none" stroke="#FF9F0A" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M610 272 H698 V752 H610" fill="none" stroke="#FF9F0A" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>切片声效库 · 试听</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #f7f6f3; --panel: #ffffff; --ink: #1d1d1f; --mute: #6e6e73; --line: #e5e3de;
+    --accent: #3b5bdb; --t1: #e8590c; --t2: #2f9e44; --t3: #868e96; --hover: #f0efea; --playing: #e7ecff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161618; --panel: #1f1f22; --ink: #ececef; --mute: #9a9aa2; --line: #2e2e33;
+      --accent: #8ea4ff; --t1: #ff922b; --t2: #69db7c; --t3: #adb5bd; --hover: #27272b; --playing: #262c45; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 -apple-system, "Hiragino Sans", "PingFang SC", sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
+    padding: 14px 20px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  #q { flex: 1 1 260px; min-width: 200px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--panel); color: var(--ink); font: inherit; }
+  .tiers { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 999px;
+    padding: 3px 11px; cursor: pointer; font: inherit; white-space: nowrap; }
+  .chip.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(190px, 230px) minmax(0, 1fr); gap: 0; }
+  nav { position: sticky; top: 60px; align-self: start; padding: 14px 10px 30px 20px; max-height: calc(100vh - 60px); overflow: auto; }
+  nav button { display: flex; justify-content: space-between; gap: 8px; width: 100%; text-align: left; border: 0;
+    background: none; color: var(--ink); padding: 5px 8px; border-radius: 6px; cursor: pointer; font: inherit; }
+  nav button:hover { background: var(--hover); }
+  nav button.on { background: var(--playing); color: var(--accent); font-weight: 600; }
+  nav .n { color: var(--mute); font-variant-numeric: tabular-nums; }
+  section { padding: 10px 20px 60px 10px; min-width: 0; }
+  .help { color: var(--mute); margin: 6px 0 14px; }
+  .row { display: grid; grid-template-columns: 30px 22px minmax(0, 1fr) auto 30px; gap: 10px; align-items: center;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer; border-bottom: 1px solid var(--line); }
+  .row:hover { background: var(--hover); }
+  .row.playing, .row.loading { background: var(--playing); }
+  .row.err .play { color: #e03131; border-color: #e03131; }
+  .why { color: #e03131; font-size: 12px; }
+  .play { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel);
+    display: grid; place-items: center; color: var(--accent); font-size: 11px; }
+  .tier { font-weight: 700; font-size: 12px; text-align: center; }
+  .tier.t1 { color: var(--t1); } .tier.t2 { color: var(--t2); } .tier.t3 { color: var(--t3); }
+  .name { overflow-wrap: anywhere; }
+  .name b { font-weight: 600; }
+  .name .d { color: var(--mute); }
+  .meta { color: var(--mute); font-size: 12px; text-align: right; white-space: nowrap; }
+  .cr { color: var(--t1); font-size: 11px; }
+  .lab { display: inline-block; font-size: 12px; color: var(--accent); margin-right: 6px; }
+  .star { border: 0; background: none; cursor: pointer; font-size: 18px; line-height: 1; padding: 2px; color: var(--line); }
+  .star:hover { color: var(--mute); }
+  .star.on { color: #f59f00; }
+  nav .fav { margin-bottom: 6px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0 0 12px; }
+  .btn { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px;
+    padding: 3px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .ok { color: var(--t2); font-size: 13px; }
+  .grp { margin: 22px 0 6px; font-size: 15px; font-weight: 650; }
+  @media (max-width: 720px) { main { grid-template-columns: 1fr; } nav { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>切片声效库</h1>
+  <input id="q" placeholder="搜索：ドン、ツッコミ、正解、拍手…（名称 / 说明 / 标签）" autocomplete="off">
+  <div class="tiers" id="tiers"></div>
+</header>
+<main>
+  <nav id="nav"></nav>
+  <section>
+    <div class="help">点一行就从头播放（■ 或 Esc 停止）；↑↓ 换一个，空格 重播，F 或点 ☆ 收藏。频度：<span class="tier t1">1</span> 几乎每期都用　<span class="tier t2">2</span> 常用　<span class="tier t3">3</span> 特定场景。</div>
+    <div class="bar" id="bar"></div>
+    <div id="list"></div>
+  </section>
+</main>
+<script>
+const DATA = /*DATA*/[];
+const CREDIT = { "ポケットサウンド": "需署名", "魔王魂": "署名可选" };
+const state = { g: "00_每期必备", t: 0, q: "" };
+const folders = [...new Set(DATA.map(r => r.f.split("/")[1]))].sort();
+let shown = [], cur = -1;
+const FAV_KEY = "sfx-fav";
+let fav = new Set(JSON.parse(localStorage.getItem(FAV_KEY) || "[]"));
+function saveFav() { localStorage.setItem(FAV_KEY, JSON.stringify([...fav])); }
+function isFav(r) { return fav.has(r.u); }
+function toggleFav(r) { isFav(r) ? fav.delete(r.u) : fav.add(r.u); saveFav(); }
+
+function folderOf(r) { return r.f.split("/")[1]; }
+function nav() {
+  const el = document.getElementById("nav");
+  const cnt = g => DATA.filter(r => g === "收藏" ? folderOf(r) !== "00_每期必备" && isFav(r)
+    : g === "全部" ? folderOf(r) !== "00_每期必备" : folderOf(r) === g).length;
+  el.innerHTML = [["收藏", "★ 收藏"]].map(([g, s]) =>
+    `<button class="fav ${g === state.g ? "on" : ""}" data-g="${g}"><span>${s}</span><span class="n">${cnt(g)}</span></button>`).join("") +
+    ["全部", ...folders].map(g =>
+    `<button class="${g === state.g ? "on" : ""}" data-g="${g}"><span>${g.replace(/^\d+_/, "")}</span><span class="n">${cnt(g)}</span></button>`).join("");
+  el.querySelectorAll("button").forEach(b => b.onclick = () => { state.g = b.dataset.g; render(); });
+}
+function tiers() {
+  const el = document.getElementById("tiers");
+  el.innerHTML = [[0, "全部频度"], [1, "1 每期"], [2, "2 常用"], [3, "3 特定"]].map(([v, s]) =>
+    `<button class="chip ${state.t === v ? "on" : ""}" data-t="${v}">${s}</button>`).join("");
+  el.querySelectorAll("button").forEach(b => b.onclick = () => { state.t = +b.dataset.t; render(); });
+}
+function esc(s) { return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function render() {
+  nav(); tiers();
+  const q = state.q.trim().toLowerCase();
+  shown = DATA.filter(r => {
+    const g = folderOf(r);
+    if (state.g === "收藏") { if (g === "00_每期必备" || !isFav(r)) return false; }
+    else if (state.g === "全部" ? g === "00_每期必备" : g !== state.g) return false;
+    if (state.t && r.t !== state.t) return false;
+    return !q || (r.n + r.d + r.l + r.f).toLowerCase().includes(q);
+  });
+  if (q && state.g !== "全部" && state.g !== "收藏" && !shown.length) { state.g = "全部"; return render(); }
+  let html = "", last = "";
+  shown.forEach((r, i) => {
+    const g = folderOf(r);
+    if ((state.g === "全部" || state.g === "收藏") && g !== last) { html += `<div class="grp">${g.replace(/^\d+_/, "")}</div>`; last = g; }
+    html += `<div class="row" data-i="${i}"><span class="play">▶</span><span class="tier t${r.t}">${r.t}</span>
+      <span class="name"><span class="lab">${esc(r.l)}</span><b>${esc(r.n)}</b>${r.d ? ` <span class="d">${esc(r.d)}</span>` : ""}</span>
+      <span class="meta">${esc(r.s)}${CREDIT[r.s] ? `<br><span class="cr">${CREDIT[r.s]}</span>` : ""}</span>
+      <button class="star ${isFav(r) ? "on" : ""}" title="收藏（F）">${isFav(r) ? "★" : "☆"}</button></div>`;
+  });
+  document.getElementById("list").innerHTML = html || `<div class="help">${state.g === "收藏" && !q
+    ? "还没有收藏。点每行右边的 ☆，或选中后按 F。" : "没有匹配的声效。"}</div>`;
+  document.querySelectorAll(".row").forEach(el => el.onclick = () => play(+el.dataset.i));
+  document.querySelectorAll(".row .play").forEach(b => b.onclick = e => {
+    e.stopPropagation(); const i = +b.closest(".row").dataset.i;
+    i === cur && au && !au.paused ? stop() : play(i); });
+  document.querySelectorAll(".row .star").forEach(b => b.onclick = e => {
+    e.stopPropagation(); star(+b.closest(".row").dataset.i); });
+  bar();
+  if (au) { au.pause(); au = null; } cur = -1;
+}
+function star(i) {
+  const r = shown[i]; if (!r) return;
+  toggleFav(r);
+  const b = document.querySelectorAll(".row")[i]?.querySelector(".star");
+  if (b) { b.classList.toggle("on", isFav(r)); b.textContent = isFav(r) ? "★" : "☆"; }
+  const keep = cur; nav(); bar(); cur = keep;
+}
+function bar() {
+  const el = document.getElementById("bar");
+  if (state.g !== "收藏" || !fav.size) { el.innerHTML = ""; return; }
+  el.innerHTML = `<button class="btn" id="cp">复制文件名（达芬奇里搜）</button><span class="ok" id="okmsg"></span>`;
+  document.getElementById("cp").onclick = async () => {
+    const names = shown.map(r => r.f.split("/").pop().replace(/\.mp3$/, "")).join("\n");
+    await navigator.clipboard.writeText(names);
+    document.getElementById("okmsg").textContent = `已复制 ${shown.length} 个`;
+  };
+}
+// 每次播放都用一个新的 Audio，避免共用的播放器卡在上一次的加载状态里
+let au = null;
+function setIcon(i, cls, ch) {
+  const row = document.querySelectorAll(".row")[i]; if (!row) return;
+  row.classList.remove("loading", "playing", "err"); if (cls) row.classList.add(cls);
+  row.querySelector(".play").textContent = ch;
+}
+function stop() {
+  if (au) { au.onerror = au.onplaying = au.onended = null; au.pause(); au.removeAttribute("src"); au.load(); au = null; }
+  if (cur >= 0) setIcon(cur, "", "▶");
+}
+function play(i, retry = 0) {
+  const r = shown[i]; if (!r) return;
+  stop(); cur = i;
+  const a = new Audio(); au = a; a.preload = "auto";
+  const url = encodeURI(r.f) + (retry ? `?r=${Date.now()}` : "");
+  setIcon(i, "loading", "…");
+  document.querySelectorAll(".row")[i]?.scrollIntoView({ block: "nearest" });
+  const fail = why => {
+    if (a !== au) return;
+    if (retry < 2) return play(i, retry + 1);       // 自动重试两次（换个地址绕开浏览器缓存）
+    setIcon(i, "err", "!");
+    const row = document.querySelectorAll(".row")[i];
+    if (row && !row.querySelector(".why")) row.querySelector(".name").insertAdjacentHTML("beforeend",
+      ` <span class="why">放不出来（${why}）。确认是用「打开试听.command」打开的，再点一次试试</span>`);
+  };
+  a.onplaying = () => a === au && setIcon(i, "playing", "■");
+  a.onended = () => a === au && setIcon(i, "", "▶");
+  a.onerror = () => fail("错误码 " + (a.error?.code ?? "?"));
+  a.src = url;
+  a.play().catch(e => { if (e.name !== "AbortError") fail(e.name); });
+  setTimeout(() => { if (a === au && a.readyState < 3 && !a.ended) fail("加载超时"); }, 4000);
+}
+document.getElementById("q").oninput = e => { state.q = e.target.value; render(); };
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowDown") { e.preventDefault(); play(Math.min(shown.length - 1, cur + 1)); }
+  if (e.key === "ArrowUp") { e.preventDefault(); play(Math.max(0, cur - 1)); }
+  if (e.key === "f" || e.key === "F") { e.preventDefault(); if (cur >= 0) star(cur); }
+  if (e.key === " ") { e.preventDefault(); play(Math.max(0, cur)); }
+  if (e.key === "Escape") stop();
+});
+render();
+</script>
+</body>
+</html>

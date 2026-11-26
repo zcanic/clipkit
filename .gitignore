@@ -1,0 +1,24 @@
+# 登录凭证：绝不上传
+cookies.txt
+*.cookies.txt
+
+# 下载下来的素材和由它算出来的东西
+streams/
+triage/
+scout/
+clips/
+out/
+素材库/声效/
+素材库/动效/
+素材库/试听.html
+素材库/_build/*.json
+素材库/_build/download.log
+
+# 环境和构建产物
+.venv/
+ClipKit/.build/
+ClipKit/build/
+__pycache__/
+*.pyc
+.DS_Store
+.claude/settings.local.json

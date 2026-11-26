@@ -1,0 +1,585 @@
+import AVFoundation
+import Foundation
+import Testing
+@testable import ClipCore
+
+@Suite struct ParserTests {
+    @Test func vttRollingDedupe() {
+        // YouTube 滚动字幕：cue 里夹着只有空格的行、10 ms 过渡条、上一行重复
+        let vtt = """
+        WEBVTT
+
+        00:00:01.000 --> 00:00:03.500 align:start position:0%
+
+        こんにちは<00:00:01.500><c>みなさん</c>
+
+        00:00:03.500 --> 00:00:03.510 align:start position:0%
+        こんにちはみなさん
+
+
+        00:00:03.510 --> 00:00:06.000 align:start position:0%
+        こんにちはみなさん
+        今日は<00:00:04.000><c>マイクラ</c>
+
+        00:00:06.000 --> 00:00:08.000 align:start position:0%
+        今日はマイクラ
+        やります
+        """
+        let cues = VTT.dedupeRolling(VTT.parse(vtt))
+        #expect(cues == [
+            Cue(start: 1.0, end: 3.5, text: "こんにちはみなさん"),
+            Cue(start: 3.51, end: 6.0, text: "今日はマイクラ"),
+            Cue(start: 6.0, end: 8.0, text: "やります"),
+        ])
+    }
+
+    @Test func srtRoundTripWithOffset() {
+        let cues = [Cue(start: 1.04, end: 3.36, text: "今日はマイクラをやっていきます。"), Cue(start: 3.6, end: 4.8, text: "え、ちょっと待って。")]
+        let parsed = SRT.parse(SRT.render(cues), offset: 7200)
+        #expect(parsed.count == 2)
+        #expect(abs(parsed[0].start - 7201.04) < 0.001)
+        #expect(parsed[1].text == "え、ちょっと待って。")
+    }
+
+    @Test func liveChatParsing() {
+        let line = #"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"message":{"runs":[{"text":"草"},{"emoji":{"shortcuts":[":_ｗｗｗ:"]}}]}}}}}],"videoOffsetTimeMsec":"12345"}}"#
+        let msgs = LiveChat.parse(Data(line.utf8))
+        #expect(msgs == [ChatMessage(time: 12.345, text: "草:_ｗｗｗ:", paid: false)])
+        #expect(LiveChat.stripEmoji(msgs[0].text) == "草")
+        #expect(LiveChat.display(":_ｗｗｗ::_ｗｗｗ:") == ("ｗｗｗ ｗｗｗ", true))
+        #expect(LiveChat.display("あぶな:_ｗｗｗ:").emojiOnly == false)
+    }
+
+    @Test func notesSplitAndJoin() {
+        let note = "え待って四時、やりすぎた · 6:19:47 楽しかった · 6:20:31 さようなら"
+        let (free, marks) = Tighten.splitNote(note)
+        #expect(free == "え待って四時、やりすぎた")
+        #expect(marks.map(\.0) == [22787, 22831])
+        #expect(Tighten.joinNote(free: free, marks: marks) == note)
+        #expect(Tighten.joinNote(free: "", marks: [(510, "わんにゃん")]) == "0:08:30 わんにゃん")
+    }
+
+    @Test func timeParsing() {
+        #expect(TimeFormat.parse("1:23:45") == 5025)
+        #expect(TimeFormat.parse("83:45.5") == 5025.5)
+        #expect(TimeFormat.hms(5025) == "1:23:45")
+        #expect(TimeFormat.hm(5025) == "1:23")
+    }
+
+    @Test func tokenEstimate() {
+        #expect(TokenEstimate.of("あいうえお") == 5)
+        #expect(TokenEstimate.of("abcdefghij") == 3)
+    }
+
+    @Test func cancellingAJobStopsTheProcess() async throws {
+        let sidecar = Sidecar(library: Library(root: FileManager.default.temporaryDirectory))
+        let handle = JobHandle()
+        let t0 = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { handle.cancel() }
+        #expect(throws: JobCancelled.self) {
+            try sidecar.runChecked(URL(fileURLWithPath: "/bin/sleep"), ["30"], handle: handle) { _ in }
+        }
+        #expect(Date().timeIntervalSince(t0) < 5)
+    }
+
+    @Test func fullASRProgressIsMonotonic() {
+        let t = FullASRTracker()
+        let lines = [
+            #"@@ {"stage":"part","index":1,"total":2,"start":0,"skipped":true}"#,
+            #"@@ {"stage":"part","index":2,"total":2,"start":1800,"skipped":false}"#,
+            #"@@ {"stage":"asr","progress":0.5}"#,
+            #"@@ {"stage":"asr","progress":1.0}"#,
+            #"@@ {"stage":"merged","path":"x"}"#,
+        ]
+        let f = lines.compactMap { t.consume($0)?.fraction }
+        #expect(f == f.sorted())
+        #expect(f.first == 0 && f.last == 1)
+        #expect(abs(f[2] - 0.725) < 0.001)   // (1 + 0.5×0.9) / 2
+    }
+
+    @Test func cutBasics() {
+        var cut = Cut(streamID: "X", title: "t")
+        cut.add(start: 100, end: 160, title: "a")
+        cut.add(start: 10, end: 40, title: "b")
+        #expect(cut.segments.map(\.id) == ["B", "A"])   // 按原片时间插入
+        #expect(cut.total == 90)
+        cut.segments[0].enabled = false
+        #expect(cut.outputOffsets() == ["A": 0])
+        // 冷开场在最前面时，新段不插到它前面
+        var c2 = Cut(streamID: "X", title: "t", segments: [CutSegment(id: "Z", start: 500, end: 505, title: "cold"), CutSegment(id: "A", start: 10, end: 20, title: "a")])
+        c2.add(start: 5, end: 8, title: "early")
+        #expect(c2.segments.map(\.title) == ["cold", "early", "a"])
+    }
+
+    @Test func downloadPlanMergesAndSkips() {
+        let cut = Cut(streamID: "X", title: "t", segments: [
+            CutSegment(id: "A", start: 100, end: 160, title: ""),
+            CutSegment(id: "B", start: 170, end: 200, title: ""),     // 离 A 10 秒 → 合并
+            CutSegment(id: "C", start: 1000, end: 1030, title: ""),
+            CutSegment(id: "D", start: 2000, end: 2010, title: ""),   // 已有素材 → 跳过
+        ])
+        let m = MediaManifest(files: [MediaFile(file: "x.mp4", start: 1990, end: 2020, fps: 60, width: 1920, height: 1080, audioRate: 44100)])
+        let plan = DownloadPlan.make(cut: cut, manifest: m, duration: 3000)
+        #expect(plan.ranges == [.init(start: 95, end: 205, ids: ["A", "B"]), .init(start: 995, end: 1035, ids: ["C"])])
+    }
+
+    @Test func fcpxmlIsValidAndFrameAligned() throws {
+        let cut = Cut(streamID: "X", title: "测试 & <片>", segments: [
+            CutSegment(id: "A", start: 100.004, end: 110.5, title: "一"),
+            CutSegment(id: "B", start: 200, end: 203.25, title: "二"),
+        ])
+        let m = MediaManifest(files: [
+            MediaFile(file: "a b.mp4", start: 95, end: 115, fps: 60, width: 1920, height: 1080, audioRate: 44100),
+            MediaFile(file: "c.mp4", start: 195, end: 208, fps: 60, width: 1920, height: 1080, audioRate: 44100),
+        ])
+        let xml = ResolveExport.fcpxml(cut: cut, manifest: m, videoDir: URL(fileURLWithPath: "/tmp/v"), title: cut.title)
+        let doc = try XMLDocument(xmlString: xml)
+        let clips = try doc.nodes(forXPath: "//spine/asset-clip") as! [XMLElement]
+        #expect(clips.count == 2)
+        // 第一段：入点 100.004-95 → 300/60s；时长 10.496s → 630/60s；第二段接在 630 帧之后
+        #expect(clips[0].attribute(forName: "start")?.stringValue == "300/60s")
+        #expect(clips[0].attribute(forName: "duration")?.stringValue == "630/60s")
+        #expect(clips[1].attribute(forName: "offset")?.stringValue == "630/60s")
+        #expect(clips[1].attribute(forName: "start")?.stringValue == "300/60s")
+        let src = try doc.nodes(forXPath: "//media-rep/@src").first?.stringValue
+        #expect(src == "file:///tmp/v/a%20b.mp4")
+        // SRT 平移到成片时间
+        let srt = ResolveExport.timelineSRT(cut: cut, transcript: [Cue(start: 201, end: 202, text: "テスト")])
+        #expect(srt.contains("00:00:11,500 --> 00:00:12,500"))
+    }
+
+    @Test func tightenGapsAndNoteMarks() {
+        let seg = CutSegment(id: "A", start: 100, end: 160, title: "", note: "0:01:45 最初 · 2:00:00 範囲外 · 1:49–1:57 赶路")
+        let cues = [Cue(start: 102, end: 105, text: "a"), Cue(start: 106, end: 110, text: "b"), Cue(start: 130, end: 140, text: "c")]
+        let g = Tighten.gaps(in: seg, transcript: cues)
+        #expect(g == [110...130, 140...160])
+        #expect(Tighten.estimate(seg, transcript: cues) == 21.5)   // 100–110.5 + 129.5–140.5
+        let marks = Tighten.noteMarks(seg.note)
+        #expect(marks.map(\.0) == [105, 7200])          // 「1:49–1:57」不算
+        #expect(marks.first?.1 == "最初")
+    }
+
+    @Test func storyboardLocatesFrames() {
+        let sb = Storyboard(level: "sb1", frameWidth: 160, frameHeight: 90, rows: 5, columns: 5, interval: 10,
+                            sheets: (0..<3).map { _ in .init(url: "x", duration: 250) })
+        #expect(sb.locate(0)! == (0, 0, 0))
+        #expect(sb.locate(59)! == (0, 1, 0))      // 第 5 帧 → 第 2 行第 1 列
+        #expect(sb.locate(250)! == (1, 0, 0))     // 第 25 帧 → 第 2 张图
+        #expect(sb.locate(99999)!.sheet == 2)     // 超出末尾 → 最后一张
+        #expect(sb.sheets(covering: 240, 510) == 0...2)
+    }
+
+    @Test(.enabled(if: ParityTests.lib.streamIDs().contains("8Me2smZujGY"))) func storyboardLevelsFromInfo() {
+        let levels = Storyboard.available(in: ParityTests.lib.streamsDir.appendingPathComponent("8Me2smZujGY")).map(\.level)
+        #expect(levels.contains("sb1") && levels.contains("sb0"))
+    }
+
+    @Test func subtitleEditing() throws {
+        var doc = SubtitleDoc(streamID: "X", blockID: "A", blockStart: 0, blockEnd: 20, cues: [
+            SubCue(start: 1, end: 3, asr: "あいうえ"), SubCue(start: 2.5, end: 5, asr: "かきくけ", zh: "测试一下"),
+        ])
+        doc.fixOverlaps()
+        #expect(doc.cues[0].end == 2.5)
+        let id = doc.cues[0].id
+        let splitID = doc.split(id, at: 1.75)
+        let new = try #require(splitID)
+        #expect(doc.cues.count == 3 && doc.cues[0].asr == "あい" && doc.cues[1].asr == "うえ" && doc.cues[1].id == new)
+        doc.mergeWithNext(id)
+        #expect(doc.cues.count == 2 && doc.cues[0].asr == "あいうえ" && doc.cues[0].end == 2.5)
+        // 每秒 > 12 字算过快：「测试一下」4 字 / 2.5 秒 = 1.6，不快
+        #expect(doc.issues()[doc.cues[1].id]?.fast == false)
+        let newID = doc.insert(at: 10)
+        #expect(doc.cues.last?.id == newID && doc.cues.last?.end == 11.5)
+        #expect(doc.progress.translated == 1)
+        #expect(doc.srt(.both, relativeTo: 0).contains("测试一下\nかきくけ"))
+    }
+
+    @Test func waveformFromGeneratedTone() async throws {
+        // 1 秒静音 + 1 秒 440 Hz 正弦（幅度 0.5），写成 wav 再读
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        do {   // 出了作用域 AVAudioFile 才会写完文件头
+            let file = try AVAudioFile(forWriting: url, settings: fmt.settings)
+            let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 32000)!
+            buf.frameLength = 32000
+            for i in 0..<32000 { buf.floatChannelData![0][i] = i < 16000 ? 0 : 0.5 * sin(Float(i) * 2 * .pi * 440 / 16000) }
+            try file.write(from: buf)
+        }
+        let w = try await Waveform.compute(media: LocalMedia(url: url, fileStart: 100, hasVideo: false), from: 100, to: 102)
+        #expect(abs(w.mins.count - 200) <= 2)
+        #expect(w.start == 100)
+        #expect((w.maxs.prefix(90).max() ?? 1) < 0.01)
+        #expect((w.maxs.suffix(90).min() ?? 0) > 0.45)
+        let p = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).peaks")
+        try w.save(to: p)
+        let back = try #require(Waveform.load(from: p))
+        #expect(back.start == 100 && back.mins.count == w.mins.count)
+    }
+
+    @Test func spectrogramFindsTheTone() {
+        // 2 秒：前 1 秒 440 Hz，后 1 秒 2000 Hz
+        let sr = 16000.0
+        let samples: [Float] = (0..<32000).map { i in
+            let f: Float = i < 16000 ? 440 : 2000
+            return 0.5 * sin(Float(i) * 2 * .pi * f / Float(sr))
+        }
+        let rows = 96
+        let sp = Spectrogram.compute(samples: samples, from: 0, to: 2, columns: 40, rows: rows)
+        func brightestRow(_ col: Int) -> Int { (0..<rows).max { sp.values[$0 * 40 + col] < sp.values[$1 * 40 + col] }! }
+        #expect(abs(brightestRow(10) - Spectrogram.row(of: 440, rows: rows)) <= 2)
+        #expect(abs(brightestRow(30) - Spectrogram.row(of: 2000, rows: rows)) <= 2)
+        #expect(sp.image()?.width == 40)
+    }
+
+    @Test func tightenedTimeline() throws {
+        // 块 100–160：台词 102–105、106–110、130–140 → 空档 110–130（20s）、140–160（块尾 20s）
+        let seg = CutSegment(id: "A", start: 100, end: 160, title: "块")
+        let cues = [Cue(start: 102, end: 105, text: "a"), Cue(start: 106, end: 110, text: "b"), Cue(start: 130, end: 140, text: "c")]
+        let keep = Tighten.keep(seg, transcript: cues)
+        #expect(keep == [100...110.5, 129.5...140.5])
+        let cut = Cut(streamID: "X", title: "t", segments: [seg])
+        let clips = Timeline.clips(cut: cut, transcript: cues, tighten: true)
+        #expect(clips.count == 2 && clips[1].offset == 10.5 && clips.last!.offset + clips.last!.duration == 21.5)
+        // 台词随片段平移：130 的那句落到 10.5 + 0.5 = 11.0
+        let mapped = ResolveExport.map(cues.map { ($0, $0.text) }, through: clips)
+        #expect(mapped.map(\.text) == ["a", "b", "c"])
+        #expect(abs(mapped[2].start - 11.0) < 0.02)
+        // FCPXML：两个片段，第二个接在第一个之后，入点跳过空档
+        let m = MediaManifest(files: [MediaFile(file: "v.mp4", start: 95, end: 165, fps: 60, width: 1920, height: 1080, audioRate: 44100)])
+        let xml = ResolveExport.fcpxml(cut: cut, clips: clips, manifest: m, videoDir: URL(fileURLWithPath: "/tmp"), title: "t")
+        let doc = try XMLDocument(xmlString: xml)
+        let items = try doc.nodes(forXPath: "//spine/asset-clip") as! [XMLElement]
+        #expect(items.count == 2)
+        #expect(items[1].attribute(forName: "offset")?.stringValue == "630/60s")
+        #expect(items[1].attribute(forName: "start")?.stringValue == "2070/60s")   // 129.5 − 95 = 34.5 s
+    }
+
+    @Test func keptGapsAndManualCuts() {
+        var seg = CutSegment(id: "A", start: 100, end: 160, title: "块")
+        let cues = [Cue(start: 102, end: 105, text: "a"), Cue(start: 106, end: 110, text: "b"), Cue(start: 130, end: 140, text: "c")]
+        // 留住 110–130 的空档：只剩块尾被切
+        seg.toggleGap(110...130)
+        #expect(Tighten.removals(seg, transcript: cues).map(\.kind) == [.keptGap, .gap])
+        #expect(Tighten.keep(seg, transcript: cues) == [100...140.5])
+        // 再点一次恢复切掉
+        seg.toggleGap(110...130)
+        #expect(seg.kept == nil)
+        // 手动剪掉 102–105 那句；相接的剪切会合并
+        seg.addCut(102, 104)
+        seg.addCut(104, 105)
+        #expect(seg.cuts == [Span(102, 105)])
+        #expect(Tighten.keep(seg, transcript: cues) == [100...102, 105...110.5, 129.5...140.5])
+        #expect(Tighten.estimate(seg, transcript: cues) == 18.5)
+        // 块外的部分不算；恢复
+        seg.addCut(150, 200)
+        #expect(Tighten.removals(seg, transcript: cues).last!.range == 150...160)
+        #expect(Tighten.keep(seg, transcript: cues).last == 129.5...140.5)
+        seg.removeCuts(overlapping: 103, 103)
+        seg.removeCuts(overlapping: 155, 155)
+        #expect(seg.cuts == nil)
+        // 旧的 cut.json（没有这两个字段）照样能读
+        let old = #"{"id":"A","start":1,"end":2,"title":"t","note":"","enabled":true}"#
+        #expect((try? JSONDecoder().decode(CutSegment.self, from: Data(old.utf8)))?.cuts == nil)
+    }
+
+    @Test func loudnessCountsBurstsNotSustainedMusic() {
+        // 20 分钟常态 -40 dB；第 3 分钟有 2 秒尖叫（-15），第 10–13 分钟是持续大声的音乐（-20）
+        var db = [Float](repeating: -40, count: 1200)
+        db[200] = -15; db[201] = -15
+        for i in 600..<780 { db[i] = -20 }
+        let ex = Loudness(db: db).peakExcess(minutes: 20)
+        #expect(ex[3] > 20)
+        #expect(ex[11] < 3)            // 整分钟都响 = BGM，不算激动
+        #expect(ex[5] == 0)
+        let peaks = Loudness(db: db).peakExcess(minutes: 20)
+        #expect(peaks.indices.max { peaks[$0] < peaks[$1] } == 3)
+    }
+
+    @Test func browserLoginErrorsAreToldApart() {
+        let blocked = #"ERROR: could not find chrome cookies database in "/Users/x/Library/Application Support/Google/Chrome""#
+        guard case .browserBlocked("chrome")? = Sidecar.classify(blocked, browser: "chrome") else { Issue.record("应是 browserBlocked"); return }
+        guard case .keychainDenied? = Sidecar.classify("ERROR: Failed to decrypt with DPAPI", browser: "chrome") else { Issue.record("应是 keychainDenied"); return }
+        guard case .botCheck? = Sidecar.classify("ERROR: Sign in to confirm you’re not a bot", browser: nil) else { Issue.record("应是 botCheck"); return }
+        // 用 cookies.txt 时不会误判成浏览器问题
+        #expect(Sidecar.classify(blocked, browser: nil) == nil)
+    }
+
+    @Test func numberedLinesWriteWithoutClobberingHumanEdits() {
+        let block = CutSegment(id: "A", start: 0, end: 60, title: "")
+        var doc = SubtitleDoc.draft(transcript: [Cue(start: 1, end: 3, text: "一。"), Cue(start: 10, end: 12, text: "二。"), Cue(start: 20, end: 22, text: "三。")],
+                                    streamID: "X", block: block)
+        doc.cues[1].zh = "人写的"
+        let lines = SubtitleDoc.parseNumbered("1\t第一\r\n#2\t第二\n# 注释\n7\t越界\n3\t第三\n")
+        #expect(lines.map(\.n) == [1, 2, 7, 3])
+        let r = doc.apply(lines, field: .zh)
+        #expect(r.changed == 2 && r.kept == [2] && r.missing == [7])
+        #expect(doc.cues.map(\.zh) == ["第一", "人写的", "第三"])
+        #expect(doc.cues.map(\.isDraft) == [true, false, true] && doc.drafts == 2)
+        // agent 可以改自己的草稿，人写的照样不碰
+        let r2 = doc.apply([(1, "第一（改）"), (2, "又来")], field: .zh)
+        #expect(r2.changed == 1 && r2.kept == [2] && doc.cues[0].zh == "第一（改）")
+        // 人确认过的草稿就算人的了
+        doc.cues[2].draft = nil
+        #expect(doc.apply([(3, "再改")], field: .zh).kept == [3])
+        #expect(doc.apply(lines, field: .zh, overwrite: true).changed == 2)   // 第 3 句本来就是「第三」
+        #expect(doc.cues[1].zh == "第二")
+        #expect(doc.apply([(1, "一！")], field: .ja).changed == 1 && doc.cues[0].isProofread)
+    }
+
+    @Test func laterASRReplacesOnlyUntouchedLines() {
+        let block = CutSegment(id: "A", start: 0, end: 60, title: "")
+        // 初稿时只有 YouTube 字幕
+        let yt = [Cue(start: 1, end: 3, text: "ゆーちゅーぶ一"), Cue(start: 10, end: 12, text: "ゆーちゅーぶ二"), Cue(start: 20, end: 22, text: "ゆーちゅーぶ三")]
+        var doc = SubtitleDoc.draft(transcript: yt, streamID: "X", block: block)
+        #expect(doc.cues.count == 3)
+        doc.cues[1].zh = "已经翻好的"            // 第二句动过
+        // 后来 0–30 秒跑了 ASR
+        let asr = [Cue(start: 1.2, end: 3, text: "えーえすあーる一"), Cue(start: 10.1, end: 12, text: "えーえすあーる二"), Cue(start: 20.5, end: 22, text: "えーえすあーる三")]
+        let isASR = { (c: Cue) in c.text.hasPrefix("えー") }
+        let n = doc.adoptASR(transcript: asr, asrCoverage: [0...30], isASR: isASR, block: block)
+        #expect(n == 2)
+        #expect(doc.cues.map(\.asr) == ["えーえすあーる一", "ゆーちゅーぶ二", "えーえすあーる三"])
+        #expect(doc.cues[1].zh == "已经翻好的")
+        // 再来一次：已经是 ASR 了，不动（手调的时间也不会被冲掉）
+        doc.cues[0].end = 2.5
+        #expect(doc.adoptASR(transcript: asr, asrCoverage: [0...30], isASR: isASR, block: block) == 0)
+        #expect(doc.cues[0].end == 2.5)
+        // ASR 没覆盖的时段不动
+        var doc2 = SubtitleDoc.draft(transcript: yt, streamID: "X", block: block)
+        #expect(doc2.adoptASR(transcript: asr, asrCoverage: [30...60], isASR: isASR, block: block) == 0)
+    }
+
+    @Test func edgeShortcutTargetsLineAtPlayheadOrNext() {
+        let a = SubCue(start: 10, end: 12, asr: "a"), b = SubCue(start: 15, end: 18, asr: "b"), c = SubCue(start: 17, end: 20, asr: "c")
+        let doc = SubtitleDoc(streamID: "X", blockID: "A", blockStart: 0, blockEnd: 30, cues: [a, b, c])
+        // 播放头在 a 里 → a
+        #expect(doc.edgeTarget(at: 11, selected: nil, last: nil)?.id == a.id)
+        // 空档里 → 下一句
+        #expect(doc.edgeTarget(at: 13, selected: nil, last: nil)?.id == b.id)
+        // b、c 重叠处：选中的优先
+        #expect(doc.edgeTarget(at: 17.5, selected: c.id, last: nil)?.id == c.id)
+        #expect(doc.edgeTarget(at: 17.5, selected: nil, last: nil)?.id == b.id)
+        // 播放头在 a 里时，选中的不是 a 也调 a
+        #expect(doc.edgeTarget(at: 11.5, selected: b.id, last: a.id)?.id == a.id)   // 播放头仍在 a 里
+        // a 的起点被推过了播放头：还选着 a、刚调过 a → 继续调 a
+        let moved = SubtitleDoc(streamID: "X", blockID: "A", blockStart: 0, blockEnd: 30,
+                                cues: [SubCue(id: a.id, start: 11.6, end: 12, asr: "a"), b, c])
+        #expect(moved.edgeTarget(at: 11.5, selected: a.id, last: a.id)?.id == a.id)
+        // 没选着它了 → 回到「下一句」规则
+        #expect(moved.edgeTarget(at: 11.5, selected: nil, last: a.id)?.id == a.id)  // 下一句恰好也是 a
+        #expect(moved.edgeTarget(at: 12.5, selected: nil, last: a.id)?.id == b.id)
+        // 最后一句之后 → 没有
+        #expect(doc.edgeTarget(at: 25, selected: nil, last: nil) == nil)
+    }
+
+    @Test func importHandwrittenCutTable() {
+        let md = """
+        | # | 起 | 止 | 长 | 内容 | 关键台词 | 字卡 |
+        |---|---|---|---|---|---|---|
+        | 0 | 2:26:44 | 2:26:49 | 0:05 | 冷开场 | やばい | 定格 |
+        | 1 | 0:08:25 | 0:09:15 | 0:50 | **鹿なのにワンニャン** 👀 | 角 | 弹幕 |
+        """
+        let cut = Cut.importMarkdown(md, streamID: "X", title: "t")
+        #expect(cut.segments.map(\.id) == ["A", "B"])
+        #expect(cut.segments[0].start == 8804)
+        #expect(cut.segments[1].title == "鹿なのにワンニャン")
+        #expect(cut.segments[1].note == "角 · 弹幕")
+    }
+
+    @Test func videoIDs() {
+        #expect(Sidecar.videoID(from: "https://www.youtube.com/live/8Me2smZujGY?si=U3t4bU6mrq6WlW4X") == "8Me2smZujGY")
+        #expect(Sidecar.videoID(from: "https://www.youtube.com/watch?v=McUkLff3U8U&t=10s") == "McUkLff3U8U")
+        #expect(Sidecar.videoID(from: "https://youtu.be/McUkLff3U8U") == "McUkLff3U8U")
+        #expect(Sidecar.videoID(from: "not a url") == nil)
+    }
+
+    @Test func cookieImportKeepsOnlyYouTube() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let src = dir.appendingPathComponent("all.txt"), dst = dir.appendingPathComponent("cookies.txt")
+        try """
+        # Netscape HTTP Cookie File
+        .youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx
+        #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tHSID\ty
+        .bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tz
+        mail.google.com\tFALSE\t/\tTRUE\t0\tGX\tw
+        """.write(to: src, atomically: true, encoding: .utf8)
+        let r = try Cookies.importNetscape(from: src, to: dst)
+        #expect(r.kept == 2 && r.dropped == 2)
+        let out = try String(contentsOf: dst, encoding: .utf8)
+        #expect(!out.contains("bilibili") && !out.contains("mail.google"))
+        let perms = try FileManager.default.attributesOfItem(atPath: dst.path)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+    }
+}
+
+/// 用 ~/clip/streams 里的真实数据，和 Python 版 scout.py 的结果对齐。数据不在时跳过。
+@Suite struct ParityTests {
+    static let lib = Library(root: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+    static var hasBridge: Bool { lib.streamIDs().contains("McUkLff3U8U") }
+
+    @Test(.enabled(if: hasBridge)) func bridgeStreamMatchesPython() throws {
+        let s = try Self.lib.load("McUkLff3U8U")
+        #expect(s.youtubeSubs.count == 2337)  // Python: 字幕 2337 行
+        #expect(s.transcriptSource == .youtube || s.transcriptSource == .mixed)
+        #expect(s.chat.count == 1419)         // 1413 条普通弹幕 + 3 SC + 3 会员
+        let peaks = Signals.compute(s, discountGreetings: false).peaks(top: 10)
+        // Python peaks.md 的前 5 个：4:21, 1:33, 4:25–4:27, 0:23, 0:45–0:46
+        #expect(peaks.prefix(5).map(\.first) == [261, 93, 265, 23, 45])
+        #expect(peaks[2].last == 267)
+        #expect(abs(peaks[0].score - 4.0) < 0.05)
+    }
+
+    /// 成片预览拼出来的长度要和导出的时间线一致（完整 / 紧缩）
+    @Test(.enabled(if: lib.streamIDs().contains("8Me2smZujGY"))) func cutPreviewMatchesTimeline() async throws {
+        let s = try Self.lib.load("8Me2smZujGY")
+        guard let cut = Cut.load(from: s.dir), MediaManifest.load(from: s.dir).files.count >= cut.enabled.count else { return }
+        for tight in [false, true] {
+            let b = try await CutPreview.build(cut: cut, stream: s, tight: tight)
+            #expect(abs(b.composition.duration.seconds - b.duration) < 0.1)
+            #expect(b.clip(at: 0)?.segID == cut.enabled.first?.id)
+            #expect(!b.cues.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: lib.streamIDs().contains("8Me2smZujGY"))) func greetingsAreDiscounted() throws {
+        let s = try Self.lib.load("8Me2smZujGY")
+        // 开场 0:00–0:03 的峰值只是「こんまほ」「きちゃ」：降权后不应再排进前 5
+        let raw = Signals.compute(s, discountGreetings: false).peaks(top: 5).map(\.first)
+        let adj = Signals.compute(s).peaks(top: 5).map(\.first)
+        #expect(raw.contains { $0 <= 2 })
+        #expect(!adj.contains { $0 <= 2 })
+        #expect(adj.contains(146))   // 2:26 落下死危機仍然在
+    }
+
+    @Test(.enabled(if: hasBridge)) func asrPatchesYouTubeSubsOnlyWhereItCovers() throws {
+        let s = try Self.lib.load("McUkLff3U8U")
+        guard s.transcriptSource == .mixed else { return }   // 没补过 ASR 就跳过
+        // 4:21 补转过 → ASR；开头 → YouTube
+        #expect(s.transcript.filter { $0.start >= 15661 && $0.start < 15700 }.allSatisfy { s.origin(of: $0) == .asr })
+        #expect(s.transcript.filter { $0.start < 300 }.allSatisfy { s.origin(of: $0) == .youtube })
+        // 补转的区间外仍是 YouTube 字幕：开头几分钟必须有台词
+        #expect(s.transcript.contains { $0.start < 300 })
+        #expect(s.transcript.count > 2000)
+    }
+
+    @Test(.enabled(if: lib.streamIDs().contains("8Me2smZujGY"))) func embeddingsFindKnownMoments() throws {
+        let s = try Self.lib.load("8Me2smZujGY")
+        let idx = try EmbeddingIndex.cached(for: s)
+        #expect(idx.dim == 512)
+        // 话题断点里要有骑马线的开头（1:44±3）和结尾（2:30±3）
+        let b = idx.boundaries()
+        #expect(b.contains { abs($0 - 104) <= 3 })
+        #expect(b.contains { abs($0 - 150) <= 3 })
+        // 换说法的查询也能找到已知段落
+        let search = HybridSearch(stream: s, index: idx)
+        #expect(search.search("ブロックが卵焼きみたいで気持ち悪い", k: 1).first.map { abs($0.minute - 44) <= 1 } == true)
+        #expect(search.search("明日の朝は寝てるから挨拶しない", k: 1).first.map { abs($0.minute - 244) <= 2 } == true)
+        // 漂移：每分钟一个 0–1 的值，开头没有「之前」的窗口时为 0
+        let drift = idx.drift()
+        #expect(drift.count == idx.minutes.count)
+        #expect(drift.allSatisfy { $0 >= 0 && $0 <= 1 })
+        #expect(drift[0] == 0)
+        // 缓存往返
+        let again = try #require(EmbeddingIndex.load(from: s.dir))
+        #expect(again.fingerprint == idx.fingerprint && again.minutes.count == idx.minutes.count)
+    }
+
+    @Test(.enabled(if: hasBridge)) func digestStaysInBudget() throws {
+        let d = Digest(stream: try Self.lib.load("McUkLff3U8U"))
+        #expect(TokenEstimate.of(d.card()) <= 200)
+        for budget in [1000, 3000] {
+            #expect(TokenEstimate.of(d.overview(budget: budget)) <= budget)
+        }
+        #expect(TokenEstimate.of(d.window(at: 15690, radius: 90, budget: 1500)) <= 1500)
+    }
+}
+
+@Suite struct TriageTests {
+    @Test func commentTimestamps() {
+        #expect(Comments.stamps(in: "1:23:45 ここ好き 12:05 も草", duration: 6000) == [725, 5025])
+        #expect(Comments.stamps(in: "35：00 かわいい", duration: nil) == [2100])
+        #expect(Comments.stamps(in: "3:99 は時刻じゃない、2:00:00 は長さ超え", duration: 3600).isEmpty)
+        let toc = Comment(text: "", likes: 0, stamps: [1, 2, 3, 4, 5])
+        #expect(toc.isTOC)
+    }
+
+    @Test func chaptersFromDescription() {
+        let d = "今日の配信\n0:00 開始\n12:30 - 馬\n1:02:03 〆\nおわり"
+        let ch = Comments.chapters(fromDescription: d, duration: 7200)
+        #expect(ch.map(\.start) == [0, 750, 3723])
+        #expect(ch[1].title == "馬")
+        #expect(Comments.chapters(fromDescription: "0:00 開始", duration: nil).isEmpty)
+    }
+
+    @Test func aucAndRobustZ() {
+        #expect(Triage.auc([1, 2, 3, 4, 5, 6], [false, false, false, true, true, true]) == 1)
+        #expect(Triage.auc([1, 1, 1, 1, 1, 1], [false, false, false, true, true, true]) == 0.5)
+        // 后半段整体变多不算高光；只有突然的一格冒出来
+        var x = [Double](repeating: 5, count: 40) + [Double](repeating: 20, count: 40)
+        x[60] = 60
+        let z = Triage.robustZ(x, window: 20)
+        #expect(z[60] > 3)
+        #expect(abs(z[70]) < 1 && abs(z[10]) < 1)
+    }
+
+    /// 合成一场：平时稀稀拉拉，第 40 分钟刷屏大笑、复读主播刚说的词，评论也点到这里
+    @Test func syntheticStreamFindsTheMoment() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("triage-\(UUID().uuidString)")
+        let src = dir.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #"{"id":"SYNTH","title":"t","duration":5400}"#.write(to: src.appendingPathComponent("src.info.json"), atomically: true, encoding: .utf8)
+        var lines: [String] = []
+        func msg(_ t: Double, _ text: String, _ a: Int) {
+            lines.append(#"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"message":{"runs":[{"text":"\#(text)"}]},"authorExternalChannelId":"U\#(a)"}}}}],"videoOffsetTimeMsec":"\#(Int(t * 1000))"}}"#)
+        }
+        let chatter = ["畑", "今日も雑談", "マイクラ楽しい", "ねむい", "それな", "なるほど", "水分補給して"]
+        var r = SystemRandomNumberGenerator()
+        for t in Swift.stride(from: 5.0, to: 5400, by: 12) { msg(t, chatter.randomElement(using: &r)!, Int.random(in: 0..<50, using: &r)) }
+        for k in 0..<60 { msg(2410 + Double(k) * 0.5, k % 3 == 0 ? "お馬さん草" : "wwwww", 100 + k) }
+        try lines.joined(separator: "\n").write(to: src.appendingPathComponent("src.live_chat.json"), atomically: true, encoding: .utf8)
+        func stamp(_ t: Double) -> String { String(format: "%02d:%02d:%06.3f", Int(t) / 3600, Int(t) / 60 % 60, t.truncatingRemainder(dividingBy: 60)) }
+        var vtt = "WEBVTT\n\n"
+        for t in Swift.stride(from: 0, to: 5400, by: 6) {
+            let text = t == 2394 ? "お馬さんになってよ" : ["今日は畑を作ります", "えっとね", "そうそう", "ここに置いて"][t / 6 % 4]
+            vtt += "\(stamp(Double(t))) --> \(stamp(Double(t) + 5))\n\(text)\n\n"
+        }
+        try vtt.write(to: src.appendingPathComponent("src.ja.vtt"), atomically: true, encoding: .utf8)
+        let comments = #"{"comments":[{"text":"40:15 お馬さんｗｗｗ","like_count":30,"parent":"root"},{"text":"40:20 ここ","like_count":2,"parent":"root"}]}"#
+        try comments.write(to: src.appendingPathComponent("comments.info.json"), atomically: true, encoding: .utf8)
+
+        let s = try StreamData.load(dir: dir)
+        #expect(s.chat.first?.author != nil)
+        #expect(s.comments.count == 2)
+        let t = Triage.compute(s)
+        let top = try #require(t.peaks.first)
+        #expect(abs(top.time - 2400) <= 60)
+        #expect(t.available.contains(.comments) && t.available.contains(.authors))
+        let blind = Triage.compute(s, options: { var o = TriageOptions(); o.useComments = false; return o }())
+        #expect(abs((blind.peaks.first?.time ?? 0) - 2400) <= 60)
+    }
+}
+
+@Suite struct PoolTests {
+    @Test func chatTableRoundTrip() {
+        let msgs = [ChatMessage(time: 1.5, text: "草\tw\nほんと", paid: false, author: "UCx"), ChatMessage(time: 9, text: "", paid: true)]
+        let back = ChatTable.parse(ChatTable.render(msgs))
+        #expect(back.count == 2)
+        #expect(back[0].text == "草 w ほんと" && back[0].author == "UCx" && back[1].paid && back[1].author == nil)
+    }
+
+    /// CLIPKIT_SLIM_TEST_DIR 指向一份 src/ 的副本时，精简它并确认精简前后算出来的粗筛一样
+    @Test func slimKeepsTriageIdentical() throws {
+        guard let path = ProcessInfo.processInfo.environment["CLIPKIT_SLIM_TEST_DIR"] else { return }
+        let dir = URL(fileURLWithPath: path)
+        let before = Triage.compute(try StreamData.load(dir: dir))
+        let (a, b) = try Pool.slim(dir.appendingPathComponent("src"))
+        let after = Triage.compute(try StreamData.load(dir: dir))
+        print("slim \(a) → \(b) bytes")
+        #expect(b < a)
+        #expect(before.peaks.map(\.time) == after.peaks.map(\.time))
+        #expect(before.stats.chat == after.stats.chat && before.stats.comments == after.stats.comments)
+    }
+}

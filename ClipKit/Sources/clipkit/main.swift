@@ -1,0 +1,726 @@
+import ArgumentParser
+import ClipCore
+import Foundation
+
+@main
+struct ClipKitCLI: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "clipkit",
+        abstract: "直播切片工作台：侦察、摘要、窗口。所有命令加 --json 输出给 agent 的格式。",
+        subcommands: [Add.self, ImportCookies.self, ASR.self, Embed.self, Search.self, CutCommand.self, Subs.self, List.self, Digest.self, Window.self, Peaks.self, TriageCommand.self, ScanCommand.self, CommentsCommand.self, LoudnessCommand.self]
+    )
+}
+
+struct Common: ParsableArguments {
+    @Option(help: "项目根目录（含 streams/）。默认从当前目录往上找。")
+    var root: String?
+
+    @Flag(help: "输出 JSON")
+    var json = false
+
+    var library: Library {
+        root.map { Library(root: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) } ?? .locate()
+    }
+}
+
+func emit<T: Encodable>(_ value: T) throws {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    print(String(decoding: try enc.encode(value), as: UTF8.self))
+}
+
+func seconds(_ s: String) throws -> Seconds {
+    guard let t = TimeFormat.parse(s) else { throw ValidationError("时间格式不对：\(s)（例：1:23:45、83:45、5025）") }
+    return t
+}
+
+// MARK: - list
+
+struct List: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "列出已侦察的场次")
+    @OptionGroup var common: Common
+
+    struct Row: Encodable {
+        let id: String, title: String, duration: Double, transcript: String, cues: Int, chat: Int, heat: Bool, peaks: [String]
+    }
+
+    func run() throws {
+        let lib = common.library
+        let rows = try lib.streamIDs().map { id -> Row in
+            let s = try lib.load(id)
+            let sig = Signals.compute(s, loudness: Loudness.load(from: s.dir))
+            return Row(id: id, title: s.info.title, duration: s.duration, transcript: s.transcriptSource.rawValue,
+                       cues: s.transcript.count, chat: s.chat.count, heat: sig.hasHeat,
+                       peaks: sig.peaks(top: 3).map { TimeFormat.hm($0.start) })
+        }
+        if common.json { return try emit(rows) }
+        for r in rows {
+            print("\(r.id)  \(TimeFormat.hms(r.duration))  \(r.transcript)/\(r.cues)  chat \(r.chat)  peaks \(r.peaks.joined(separator: " "))  \(r.title)")
+        }
+    }
+}
+
+// MARK: - digest
+
+struct Digest: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "分层摘要：L0 场次卡片 / L1 分段概览")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Option(help: "层级：0 = 场次卡片，1 = 分段概览") var layer = 1
+    @Option(help: "token 预算（L1）") var budget = 3000
+    @Option(help: "L1 每行合并几分钟") var step = 5
+
+    struct Out: Encodable { let id: String, layer: Int, tokens: Int, budget: Int?, text: String }
+
+    func run() throws {
+        let d = ClipCore.Digest(stream: try common.library.load(id))
+        let text = layer == 0 ? d.card() : d.overview(budget: budget, step: step)
+        let tokens = TokenEstimate.of(text)
+        if common.json { return try emit(Out(id: id, layer: layer, tokens: tokens, budget: layer == 0 ? nil : budget, text: text)) }
+        print(text)
+        FileHandle.standardError.write(Data("≈\(tokens) tokens\n".utf8))
+    }
+}
+
+// MARK: - window
+
+struct Window: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "L2 窗口：某时刻前后的台词 + 弹幕原文")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Argument(help: "中心时刻，如 2:26:40") var at: String
+    @Option(help: "前后各多少秒") var radius: Double = 90
+    @Option(help: "token 预算") var budget = 1500
+
+    struct Out: Encodable { let id: String, at: Double, radius: Double, tokens: Int, text: String }
+
+    func run() throws {
+        let t = try seconds(at)
+        let text = ClipCore.Digest(stream: try common.library.load(id)).window(at: t, radius: radius, budget: budget)
+        if common.json { return try emit(Out(id: id, at: t, radius: radius, tokens: TokenEstimate.of(text), text: text)) }
+        print(text)
+    }
+}
+
+// MARK: - peaks
+
+struct Peaks: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "候选高光（综合分排序）")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Option(help: "列出几个") var top = 10
+
+    struct Out: Encodable { let start: Double, end: Double, score: Double, label: String, why: String, block: String? }
+
+    func run() throws {
+        let s = try common.library.load(id)
+        let sig = Signals.compute(s, loudness: Loudness.load(from: s.dir))
+        let segs = Cut.load(from: s.dir)?.segments ?? []
+        let out = sig.peaks(top: top).map { p -> Out in
+            let ms = sig.minutes[p.first...min(p.last, sig.minutes.count - 1)]
+            var why: [String] = []
+            if let m = ms.map(\.chat).max(), m > 0 { why.append("弹幕 \(m)/分") }
+            if let m = ms.map({ $0.reactions[.laugh] ?? 0 }).max(), m > 0 { why.append("笑 \(m)") }
+            if let m = ms.map(\.loud).max(), m >= 15 { why.append("声 +\(Int(m)) dB") }
+            if let m = ms.map(\.paid).max(), m > 0 { why.append("SC \(m)") }
+            let hit = segs.first { $0.start < p.end && p.start < $0.end }?.id
+            return Out(start: p.start, end: p.end, score: (p.score * 10).rounded() / 10,
+                       label: "\(TimeFormat.hms(p.start))–\(TimeFormat.hms(p.end))", why: why.joined(separator: " · "), block: hit)
+        }
+        if common.json { return try emit(out) }
+        for (i, p) in out.enumerated() {
+            print(String(format: "%2d. %@  %+.1f  ", i + 1, p.label, p.score) + p.why + (p.block.map { "  ← 已在块 \($0)" } ?? ""))
+        }
+    }
+}
+
+// MARK: - add
+
+struct Add: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "侦察一场直播：下载元数据、日语字幕、聊天回放到 streams/<ID>/src/")
+    @OptionGroup var common: Common
+    @Argument(help: "直播链接或视频 ID") var url: String
+    @Flag(help: "不下载聊天回放") var noChat = false
+    @Flag(help: "顺便抓评论（热门前 3000 条，纯文字），给 triage 用") var comments = false
+
+    struct Out: Encodable { let id: String, title: String, duration: Double, transcript: String, chat: Int, peaks: [String] }
+
+    func run() throws {
+        let lib = common.library
+        let quiet = common.json
+        let id = try Sidecar(library: lib).scout(url: url, chat: !noChat) { line in
+            if !quiet, line.hasPrefix("[info]") || line.hasPrefix("ERROR") { FileHandle.standardError.write(Data((line + "\n").utf8)) }
+        }
+        if comments {
+            try Sidecar(library: lib).fetchComments(id: id) { line in
+                if !quiet, line.hasPrefix("[youtube]") && line.contains("omment") { FileHandle.standardError.write(Data((line + "\n").utf8)) }
+            }
+        }
+        let s = try lib.load(id)
+        let peaks = Signals.compute(s, loudness: Loudness.load(from: s.dir)).peaks(top: 5).map { TimeFormat.hm($0.start) }
+        let out = Out(id: id, title: s.info.title, duration: s.duration, transcript: s.transcriptSource.rawValue, chat: s.chat.count, peaks: peaks)
+        if common.json { return try emit(out) }
+        print("\(id)  \(TimeFormat.hms(s.duration))  \(s.transcriptSource.rawValue)/\(s.transcript.count)  chat \(s.chat.count)  peaks \(peaks.joined(separator: " "))")
+        print(s.info.title)
+        if s.transcriptSource == .none { print("没有日语字幕：用 asr_full.py 整场转写，或过几小时再跑一次") }
+    }
+}
+
+// MARK: - cookies
+
+struct ImportCookies: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "cookies", abstract: "导入浏览器扩展导出的 cookies.txt，只保留 YouTube 的行")
+    @OptionGroup var common: Common
+    @Argument(help: "导出的 cookies 文件") var file: String
+
+    func run() throws {
+        let lib = common.library
+        let src = URL(fileURLWithPath: (file as NSString).expandingTildeInPath)
+        let r = try Cookies.importNetscape(from: src, to: Sidecar(library: lib).cookies)
+        print("保留 \(r.kept) 行 YouTube cookie，丢弃 \(r.dropped) 行其他网站。原文件可以删了：\(src.path)")
+    }
+}
+
+// MARK: - asr
+
+struct ASR: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "转写：默认整场（可断点续跑）；给 --from/--to 只转一段",
+        discussion: "--json 时逐行输出进度 JSON：{\"stage\",\"fraction\",\"detail\"}")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Option(help: "起点，如 2:12:00") var from: String?
+    @Option(help: "终点，如 2:23:00") var to: String?
+
+    struct Line: Encodable { let stage: String, fraction: Double?, detail: String }
+
+    func run() throws {
+        let job: JobKind
+        switch (from, to) {
+        case let (a?, b?): job = .asrRange(id: id, from: try seconds(a), to: try seconds(b))
+        case (nil, nil): job = .asrFull(id: id)
+        default: throw ValidationError("--from 和 --to 要一起给")
+        }
+        let json = common.json
+        let t0 = Date()
+        try Sidecar(library: common.library).run(job) { p in
+            if json {
+                let enc = JSONEncoder()
+                if let d = try? enc.encode(Line(stage: p.stage, fraction: p.fraction, detail: p.detail)) { print(String(decoding: d, as: UTF8.self)); fflush(stdout) }
+            } else {
+                let pct = p.fraction.map { String(format: "%3.0f%%", $0 * 100) } ?? "  … "
+                FileHandle.standardError.write(Data("\u{1B}[2K\r\(pct)  \(p.stage)  \(p.detail)".utf8))
+            }
+        }
+        if !json { FileHandle.standardError.write(Data("\n完成，用时 \(Int(Date().timeIntervalSince(t0))) 秒\n".utf8)) }
+    }
+}
+
+// MARK: - embed / search
+
+struct Embed: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "逐分钟嵌入台词（缓存到 embeddings.f16），输出话题分段")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Flag(help: "忽略缓存重算") var force = false
+
+    struct Out: Encodable { let id: String, minutes: Int, chapters: [String], seconds: Double }
+
+    func run() throws {
+        let s = try common.library.load(id)
+        let t0 = Date()
+        if force { try? FileManager.default.removeItem(at: s.dir.appendingPathComponent("embeddings.json")) }
+        let idx = try EmbeddingIndex.cached(for: s) { p in
+            if !common.json { FileHandle.standardError.write(Data("\u{1B}[2K\r嵌入 \(Int(p * 100))%".utf8)) }
+        }
+        let chapters = idx.boundaries().map { TimeFormat.hm(Double($0) * 60) }
+        let out = Out(id: id, minutes: idx.minutes.compactMap { $0 }.count, chapters: chapters, seconds: Date().timeIntervalSince(t0))
+        if common.json { return try emit(out) }
+        FileHandle.standardError.write(Data("\n".utf8))
+        print("\(out.minutes) 分钟有台词 · 用时 \(String(format: "%.1f", out.seconds)) 秒")
+        print("话题断点：\(chapters.joined(separator: "  "))")
+    }
+}
+
+struct Search: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "按语义搜台词（需要先 embed，没有会自动算）")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID") var id: String
+    @Argument(help: "要找的内容，日语效果最好") var query: String
+    @Option(help: "返回几条") var top = 6
+
+    struct Hit: Encodable { let at: String, score: Double, semantic: Double, lexical: Double, said: String }
+
+    func run() throws {
+        let s = try common.library.load(id)
+        let idx = try EmbeddingIndex.cached(for: s)
+        let d = ClipCore.Digest(stream: s)
+        let r = { (x: Double) in (x * 1000).rounded() / 1000 }
+        let hits = HybridSearch(stream: s, index: idx).search(query, k: top).map { h in
+            Hit(at: TimeFormat.hms(Double(h.minute) * 60), score: r(h.score), semantic: r(h.semantic), lexical: r(h.lexical),
+                said: String(d.text(in: Double(h.minute) * 60, Double(h.minute + 1) * 60).prefix(56)))
+        }
+        if common.json { return try emit(hits) }
+        for h in hits { print("\(h.at)  \(String(format: "%.2f", h.score)) (语义 \(String(format: "%.2f", h.semantic)) 词面 \(String(format: "%.2f", h.lexical)))  \(h.said)") }
+    }
+}
+
+// MARK: - cut
+
+struct CutCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "cut", abstract: "割点表：导入、查看、增删、下载素材、导出达芬奇时间线",
+        subcommands: [Show.self, Import.self, AddSeg.self, SetSeg.self, Toggle.self, Fetch.self, Export.self], defaultSubcommand: Show.self)
+
+    static func load(_ common: Common, _ id: String) throws -> (StreamData, Cut) {
+        let s = try common.library.load(id)
+        return (s, Cut.load(from: s.dir) ?? Cut(streamID: id, title: AppTitle.short(s.info.title)))
+    }
+
+    struct Show: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "显示割点表（--json 给 agent）")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        func run() throws {
+            let (s, cut) = try CutCommand.load(common, id)
+            if common.json { return try emit(cut) }
+            print(cut.markdown())
+            let est = Tighten.estimate(cut, transcript: s.transcript)
+            print("紧缩空档（>4 秒的停顿只留 1 秒）后约 \(TimeFormat.hms(est))")
+            for seg in cut.enabled {
+                let g = Tighten.gaps(in: seg, transcript: s.transcript)
+                print("  \(seg.id) \(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(Tighten.estimate(seg, transcript: s.transcript)))  空档 \(g.count) 处")
+            }
+        }
+    }
+
+    struct Import: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "从手写的 cut.md 表格导入（原文件另存为 cut.draft.md）")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Argument(help: "默认 streams/<ID>/cut.md") var file: String?
+        func run() throws {
+            let s = try common.library.load(id)
+            let src = file.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? s.dir.appendingPathComponent("cut.md")
+            let text = try String(contentsOf: src, encoding: .utf8)
+            let cut = ClipCore.Cut.importMarkdown(text, streamID: id, title: AppTitle.short(s.info.title))
+            guard !cut.segments.isEmpty else { throw ValidationError("表格里没有找到「起 | 止」两列时间") }
+            if src.lastPathComponent == "cut.md" {
+                try? text.write(to: s.dir.appendingPathComponent("cut.draft.md"), atomically: true, encoding: .utf8)
+            }
+            try cut.save(to: s.dir)
+            print("导入 \(cut.segments.count) 段，成片 \(TimeFormat.hms(cut.total))")
+        }
+    }
+
+    struct AddSeg: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "add", abstract: "加一段")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Argument var from: String
+        @Argument var to: String
+        @Argument var title: String
+        @Option var note = ""
+        func run() throws {
+            var (s, cut) = try CutCommand.load(common, id)
+            let seg = cut.add(start: try seconds(from), end: try seconds(to), title: title, note: note)
+            try cut.save(to: s.dir)
+            print("加入 \(seg.id)：\(TimeFormat.hms(seg.start))–\(TimeFormat.hms(seg.end))，成片 \(TimeFormat.hms(cut.total))")
+        }
+    }
+
+    struct SetSeg: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "set", abstract: "改某一块：入出点、标题、备注（只改给了的项），如 set <ID> B --start 34:43 --title …")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Argument var seg: String
+        @Option(help: "入点，如 34:43") var start: String?
+        @Option(help: "出点") var end: String?
+        @Option var title: String?
+        @Option(help: "整条备注（会替换原来的）") var note: String?
+        @Option(help: "在备注末尾追加一条（用 · 隔开）") var addNote: String?
+        func run() throws {
+            var (s, cut) = try CutCommand.load(common, id)
+            guard let i = cut.segments.firstIndex(where: { $0.id == seg }) else { throw ValidationError("割点表里没有 \(seg)") }
+            var g = cut.segments[i]
+            if let start { g.start = try seconds(start) }
+            if let end { g.end = try seconds(end) }
+            guard g.end > g.start else { throw ValidationError("出点要晚于入点") }
+            if let d = s.info.duration, g.end > d + 1 { throw ValidationError("出点超过整场长度 \(TimeFormat.hms(d))") }
+            if let title { g.title = title }
+            if let note { g.note = note }
+            if let addNote, !addNote.isEmpty { g.note = g.note.isEmpty ? addNote : g.note + " · " + addNote }
+            guard g != cut.segments[i] else { print("没有变化"); return }
+            let old = cut.segments[i]
+            cut.segments[i] = g
+            try cut.save(to: s.dir)
+            if old.start != g.start || old.end != g.end {
+                print("\(seg)：\(TimeFormat.hms(old.start))–\(TimeFormat.hms(old.end)) → \(TimeFormat.hms(g.start))–\(TimeFormat.hms(g.end))（素材不够的话 cut fetch 补）")
+            }
+            print("\(seg) 已更新，成片 \(TimeFormat.hms(cut.total))")
+        }
+    }
+
+    struct Toggle: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "启用/停用某几段，如 toggle <ID> F G")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Argument var segs: [String]
+        func run() throws {
+            var (s, cut) = try CutCommand.load(common, id)
+            for k in segs { if let i = cut.segments.firstIndex(where: { $0.id == k }) { cut.segments[i].enabled.toggle() } }
+            try cut.save(to: s.dir)
+            print("成片 \(TimeFormat.hms(cut.total))（\(cut.enabled.count) 段）")
+        }
+    }
+
+    struct Fetch: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "下载割点表要用的片段（前后各留 5 秒，相邻段合并）")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Flag(help: "只显示计划，不下载") var dryRun = false
+        func run() throws {
+            let (s, cut) = try CutCommand.load(common, id)
+            if dryRun {
+                let plan = DownloadPlan.make(cut: cut, manifest: MediaManifest.load(from: s.dir), duration: s.duration)
+                for r in plan.ranges { print("\(TimeFormat.hms(r.start))–\(TimeFormat.hms(r.end))  \(r.ids.joined(separator: " "))") }
+                print("共 \(plan.ranges.count) 个文件，约 \(TimeFormat.hms(plan.ranges.reduce(0) { $0 + $1.end - $1.start }))")
+                return
+            }
+            try Sidecar(library: common.library).run(.fetchCut(id: id)) { p in
+                FileHandle.standardError.write(Data("\u{1B}[2K\r\(p.fraction.map { String(format: "%3.0f%%", $0 * 100) } ?? "  … ")  \(p.stage)  \(p.detail)".utf8))
+            }
+            FileHandle.standardError.write(Data("\n".utf8))
+        }
+    }
+
+    struct Export: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "导出达芬奇时间线：完整版 <ID>_cut 和紧缩版 <ID>_cut_tight（各带 .fcpxml / .srt / .both.srt）")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Flag(name: .long, help: "导出后直接送进达芬奇当前打开的项目（时间线 + 标记 + 字幕轨）；要达芬奇 Studio 开着、外部脚本 = 本地")
+        var resolve = false
+        @Option(name: .long, help: "只送一版：full / tight（默认两版都送）")
+        var only: String?
+        func run() throws {
+            let (s, cut) = try CutCommand.load(common, id)
+            let r = try ResolveExport.write(cut: cut, stream: s)
+            print("\(r.clips) 块 · 完整 \(TimeFormat.hms(r.duration)) · 紧缩 \(TimeFormat.hms(r.tightDuration))")
+            print(r.fcpxml.path)
+            print(r.tightFCPXML.path)
+            guard resolve else { return }
+            let items = ResolveBridge.items(r, title: cut.title, full: only != "tight", tight: only != "full")
+            let fps = MediaManifest.load(from: s.dir).files.first?.fps ?? 60
+            let rep = try ResolveBridge.send(items, fps: fps, folder: "ClipKit \(s.id)") { print("  " + $0) }
+            print("已送进达芬奇项目「\(rep.project)」")
+            for t in rep.timelines {
+                print("  \(t.name)：\(t.clips) 个片段 · \(String(format: "%.2f", t.minutes)) 分 · 标记 \(t.markers)/\(t.markersWanted) · 字幕 \(t.subtitles) 条")
+            }
+        }
+    }
+}
+
+enum AppTitle {
+    static func short(_ t: String) -> String {
+        let s = t.replacingOccurrences(of: #"【[^】]*】"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\([^)]*\)"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? t : s
+    }
+}
+
+// MARK: - subs
+
+struct Subs: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "字幕：每个割点块一份 subs/<块>.json（ASR 原文 / 日语校对 / 中文）",
+        subcommands: [SubsShow.self, SubsSet.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
+}
+
+struct SubsShow: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "show", abstract: "某块的字幕（带编号，subs set 用同一套编号）；没有就生成初稿并保存")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Flag(help: "全部列出（默认只列前 40 条）") var all = false
+    @Flag(help: "制表符分隔：编号 起 止 日语 中文 状态（草稿 / 定稿 / 空），一行一句，给 agent 翻译用") var tsv = false
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }) else { throw ValidationError("割点表里没有 \(block)") }
+        let doc: SubtitleDoc
+        if let d = SubtitleDoc.load(s.dir, block: block) { doc = d } else {
+            doc = SubtitleDoc.draft(stream: s, block: seg); try doc.save(to: s.dir)
+        }
+        if common.json { return try emit(doc) }
+        if tsv {
+            func clean(_ t: String) -> String { t.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+            for (i, c) in doc.cues.enumerated() {
+                let state = c.isDraft ? "草稿" : (c.isTranslated ? "定稿" : "")
+                print("\(i + 1)\t\(TimeFormat.hms(c.start))\t\(TimeFormat.hms(c.end))\t\(clean(c.japanese))\t\(clean(c.zh))\t\(state)")
+            }
+            return
+        }
+        let p = doc.progress
+        print("\(block) \(seg.title) · \(doc.cues.count) 条 · 校对 \(p.proofread) · 中文 \(p.translated) · 待审草稿 \(doc.drafts)")
+        let shown = all ? doc.cues[...] : doc.cues.prefix(40)
+        for (i, c) in shown.enumerated() {
+            print("\(String(format: "%3d", i + 1))  \(TimeFormat.hms(c.start))  \(c.japanese)\(c.isTranslated ? "  ｜ \(c.zh)" : "")\(c.isDraft ? "（草稿）" : "")")
+        }
+        if !all, doc.cues.count > 40 { print("…还有 \(doc.cues.count - 40) 条（--all 看全部，--tsv 给 agent）") }
+    }
+}
+
+struct SubsSet: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "set", abstract: "按编号写中文（或 --ja 日语校对）：每行「编号<TAB>文字」，从文件或标准输入读。写进去的标成草稿，在 app 里改过或回车确认才算定稿；app 2 秒内载入，⌘Z 可撤销")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Argument(help: "文件；不给就读标准输入") var file: String?
+    @Flag(help: "写日语校对而不是中文") var ja = false
+    @Flag(help: "连人写过 / 确认过的句子也覆盖（默认只改空的和自己的草稿）") var overwrite = false
+    @Flag(help: "只显示会改什么，不写") var dryRun = false
+    func run() throws {
+        let s = try common.library.load(id)
+        guard var doc = SubtitleDoc.load(s.dir, block: block) else { throw ValidationError("\(block) 还没有字幕，先 clipkit subs show \(id) \(block)") }
+        let text: String
+        if let file { text = try String(contentsOf: URL(fileURLWithPath: (file as NSString).expandingTildeInPath), encoding: .utf8) }
+        else { text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self) }
+        let lines = SubtitleDoc.parseNumbered(text)
+        guard !lines.isEmpty else { throw ValidationError("没读到「编号<TAB>文字」格式的行") }
+        let r = doc.apply(lines, field: ja ? .ja : .zh, overwrite: overwrite)
+        if !dryRun, r.changed > 0 { try doc.save(to: s.dir) }
+        let p = doc.progress
+        print("\(dryRun ? "会写" : "写了") \(r.changed) 句 · 现在校对 \(p.proofread)/\(doc.cues.count) · 中文 \(p.translated)/\(doc.cues.count) · 待审草稿 \(doc.drafts)")
+        if !r.kept.isEmpty { print("人写过 / 确认过，没覆盖（--overwrite 才改）：\(r.kept.map(String.init).joined(separator: " "))") }
+        if !r.missing.isEmpty { print("编号超出范围（1–\(doc.cues.count)）：\(r.missing.map(String.init).joined(separator: " "))") }
+    }
+}
+
+struct SubsExport: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "export", abstract: "导出成片时间线 SRT（与 FCPXML 对齐）")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Option(help: "zh / ja / both") var lang = "zh"
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let cut = Cut.load(from: s.dir), let l = SubtitleDoc.Language(rawValue: lang) else { throw ValidationError("没有割点表，或 --lang 不对") }
+        let out = s.dir.appendingPathComponent("export/\(id)_cut.\(lang).srt")
+        try FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fps = MediaManifest.load(from: s.dir).files.first?.fps ?? 60
+        try SubtitleDoc.timelineSRT(cut: cut, stream: s, lang: l, fps: fps).write(to: out, atomically: true, encoding: .utf8)
+        print(out.path)
+    }
+}
+
+struct SubsWave: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "wave", abstract: "算某块的波形（调试用，输出耗时）")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    func run() async throws {
+        let s = try common.library.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }),
+              let media = LocalMedia.find(streamDir: s.dir, from: seg.start, to: seg.end) else { throw ValidationError("没有这块或没有本地媒体") }
+        let t0 = Date()
+        let w = try await Waveform.compute(media: media, from: seg.start, to: seg.end)
+        print("\(media.url.lastPathComponent) · \(TimeFormat.hms(seg.duration)) → \(w.mins.count) 组峰值 · \(String(format: "%.2f", Date().timeIntervalSince(t0))) 秒")
+    }
+}
+
+struct SubsSpectro: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "spectro", abstract: "算某块开头 N 秒的频谱（调试用）")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Option var seconds: Double = 30
+    func run() async throws {
+        let s = try common.library.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }),
+              let media = LocalMedia.find(streamDir: s.dir, from: seg.start, to: seg.end) else { throw ValidationError("没有这块或没有本地媒体") }
+        let t0 = Date()
+        let samples = try await PCM.read(media: media, from: seg.start, to: seg.start + seconds)
+        let t1 = Date()
+        let sp = Spectrogram.compute(samples: samples, from: seg.start, to: seg.start + seconds, columns: 1200)
+        let img = sp.image()
+        print("\(media.url.lastPathComponent) 读 \(samples.count) 采样 \(String(format: "%.2f", t1.timeIntervalSince(t0))) 秒 · FFT+图 \(String(format: "%.2f", Date().timeIntervalSince(t1))) 秒 · 图 \(img?.width ?? -1)×\(img?.height ?? -1)")
+    }
+}
+
+// MARK: - loudness
+
+struct LoudnessCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "loudness", abstract: "算整场响度（每秒 RMS），缓存到 loudness.f16；列出最激动的几分钟")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Flag(help: "已有缓存也重算") var force = false
+    @Option var top = 15
+
+    func run() async throws {
+        let s = try common.library.load(id)
+        var l = force ? nil : Loudness.load(from: s.dir)
+        if l == nil {
+            let t0 = Date()
+            l = try await Loudness.compute(streamDir: s.dir, duration: s.duration)
+            try l!.save(to: s.dir)
+            FileHandle.standardError.write("算完 \(String(format: "%.1f", Date().timeIntervalSince(t0))) 秒\n".data(using: .utf8)!)
+        }
+        let n = max(1, Int((s.duration / 60).rounded(.up)))
+        let loud = l!.peakExcess(minutes: n)
+        let ranked = loud.indices.sorted { loud[$0] > loud[$1] }.prefix(top)
+        for m in ranked { print("\(TimeFormat.hms(Double(m) * 60))  +\(Int(loud[m])) dB") }
+    }
+}
+
+
+// MARK: - triage
+
+struct CommentsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "comments", abstract: "抓一场直播的评论（纯文字，不碰视频）→ src/comments.info.json")
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID（可以多个）") var ids: [String]
+    @Option(help: "最多几条楼主评论（按热门）") var max = 3000
+
+    func run() throws {
+        let lib = common.library
+        for id in ids {
+            try Sidecar(library: lib).fetchComments(id: id, max: max) { line in
+                if line.contains("omment") || line.hasPrefix("ERROR") { FileHandle.standardError.write(Data((line + "\n").utf8)) }
+            }
+            let s = try lib.load(id)
+            print("\(id)  评论 \(s.comments.count)  带时间戳 \(s.comments.filter { !$0.stamps.isEmpty }.count)")
+        }
+    }
+}
+
+struct TriageCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "triage",
+        abstract: "粗筛：只用自动字幕 + 弹幕 + 评论，排出高光和 11–24 分钟候选段（多场时先给一张对比表）",
+        discussion: """
+        信号（30 秒一格，相对前后 10 分钟的稳健 z 分数）：
+          弹幕  量、发言人数、反应词比例、刷屏（重复率）、突变（字符二元组相对前 5 分钟的交叉熵）、
+                罕见（整场字符 3-gram 模型留一法的 bits/字）、SC
+          字幕  语速；话题切换（前后 2 分钟 TF-IDF 余弦距离，只用来吸切点）
+          交叉  复读台词：弹幕里出现主播刚说过的词的比例（也用来自动估弹幕延迟）
+          评论  时间戳点名（赞数加权、目录型降权）+ 没写时间戳但内容能对上某一处的
+        有评论时间戳就拿它当弱标签，检验「不看评论」的分数（AUC、峰命中率 vs 随机平移）。
+        """)
+    @OptionGroup var common: Common
+    @Argument(help: "视频 ID（可以多个；不给就是粗筛池 + 已侦察的全部场次）") var ids: [String] = []
+    @Flag(help: "只看粗筛池（triage/）") var pool = false
+    @Option(help: "列几个峰") var top = 10
+    @Option(help: "弹幕延迟秒数（默认按复读台词自动估）") var lag: Double?
+    @Option(help: "一格几秒") var bin: Double = 30
+    @Flag(help: "评论只用来检验，不计入综合分") var blind = false
+    @Flag(help: "只要对比表") var brief = false
+
+    struct Out: Encodable {
+        let id: String, title: String
+        let stats: TriageStats
+        let lag: Double, lagAuto: Bool
+        let channels: [String]
+        let peaks: [TriagePeak]
+        /// 每个峰落在哪个已有的块里（没有 = nil）
+        let peakBlocks: [String?]
+        let clips: [TriageClip]
+        let eval: TriageEval?
+    }
+
+    func run() throws {
+        let lib = common.library
+        let list = !ids.isEmpty ? ids : pool ? lib.poolIDs() : Array(Set(lib.poolIDs() + lib.streamIDs())).sorted()
+        var opts = TriageOptions()
+        opts.chatLag = lag; opts.bin = bin; opts.topPeaks = top; opts.useComments = !blind
+        var outs: [Out] = []
+        for id in list {
+            let s = try lib.loadAny(id)
+            let t = Triage.compute(s, loudness: Loudness.load(from: s.dir), options: opts)
+            let segs = Cut.load(from: s.dir)?.segments ?? []
+            let blocks = t.peaks.map { p in segs.first { $0.start <= p.time + opts.bin && p.time <= $0.end }?.id }
+            outs.append(Out(id: id, title: s.info.title, stats: t.stats, lag: t.lag, lagAuto: t.lagAuto,
+                            channels: t.available.map(\.rawValue), peaks: t.peaks, peakBlocks: blocks, clips: t.clips, eval: t.eval))
+        }
+        if common.json { return try emit(outs) }
+        let hms = TimeFormat.hms
+        if outs.count > 1 {
+            print("场次          时长      字幕     弹幕/分(中位/p95)  反应峰谷比  评论(时间戳)  最佳段密度")
+            for o in outs.sorted(by: { $0.stats.spikiness > $1.stats.spikiness }) {
+                let st = o.stats
+                print(String(format: "%@  %8@  %-7@  %5.0f / %-5.0f       %5.1f      %4d(%d)       %@",
+                             o.id, hms(st.duration), st.transcript, st.chatPerMinuteMedian, st.chatPerMinuteP95,
+                             st.spikiness, st.comments, st.commentStamps,
+                             o.clips.map(\.density).max().map { String(format: "%.2f", $0) } ?? "—"))
+            }
+            print("反应峰谷比 = 每分钟反应词条数 p95 / 中位数，可以跨场比；段密度是场内相对值\n")
+            if brief { return }
+        }
+        for o in outs {
+            let st = o.stats
+            print("━━ \(o.id)  \(hms(st.duration))  \(o.title)")
+            print("   字幕 \(st.transcript) · 弹幕 \(st.chat) 条 / \(st.authors) 人 · 评论 \(st.comments)（时间戳 \(st.commentStamps)，内容对上 \(st.groundedComments)）· 章节 \(st.chapters)")
+            print("   弹幕延迟 \(Int(o.lag)) 秒\(o.lagAuto ? "（按复读台词估）" : "") · 用到：\(o.channels.compactMap { TriageFeature(rawValue: $0)?.label }.joined(separator: " "))")
+            if let e = o.eval {
+                var line = "   检验（\(e.labels) 个评论时间戳，不看评论的分数）：AUC \(e.auc.map { String(format: "%.2f", $0) } ?? "—")"
+                if let p = e.peakPrecision, let r = e.peakPrecisionRandom, let pv = e.p {
+                    line += String(format: " · 峰命中 %.0f%%（随机 %.0f%%，p=%.2f）", p * 100, r * 100, pv)
+                }
+                print(line)
+                let best = e.featureAUC.sorted { $0.value > $1.value }.prefix(4)
+                    .map { "\(TriageFeature(rawValue: $0.key)?.label ?? $0.key) \(String(format: "%.2f", $0.value))" }
+                if !best.isEmpty { print("   单轨 AUC：" + best.joined(separator: " · ")) }
+            }
+            if !o.clips.isEmpty {
+                print("   候选段：")
+                for c in o.clips {
+                    print("     \(hms(c.start))–\(hms(c.end))  \(Int(((c.end - c.start) / 60).rounded())) 分  密度 \(String(format: "%.2f", c.density))  峰 \(c.peaks)  评论 \(c.commentHits)  [\(c.startSnap) / \(c.endSnap)]")
+                }
+            }
+            if brief { continue }
+            print("   高光：")
+            let inBlocks = o.peakBlocks.compactMap { $0 }
+            if !inBlocks.isEmpty { print("   （\(inBlocks.count)/\(o.peaks.count) 个峰落在你已有的块里：\(Set(inBlocks).sorted().joined(separator: " "))）") }
+            for (i, p) in o.peaks.enumerated() {
+                print(String(format: "   %2d. %@  %+.1f  ", i + 1, hms(p.time), p.score) + p.why.joined(separator: " · ") + (o.peakBlocks[i].map { "  ← 块 \($0)" } ?? ""))
+                if let c = p.chat { print("         弹幕「\(c.prefix(40))」×\(p.chatCount)") }
+                if let l = p.line { print("         台词「\(l.prefix(40))」") }
+                for c in p.comments { print("         评论 \(c)") }
+            }
+            print("")
+        }
+    }
+}
+
+
+struct ScanCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "scan",
+        abstract: "批量粗筛：只抓文字（元数据、自动字幕、聊天、热门评论）进粗筛池 triage/，不碰音视频，然后出对比表",
+        discussion: """
+        粗筛池和侦察（streams/）分开，app 侧栏里不显示，整个 triage/ 删掉也无妨。每场抓完立刻精简
+        （去掉格式表等，聊天转成 chat.tsv），一场 6 小时的直播约 1–2 MB。看中了用 clipkit add <ID>
+        转成正式侦察：字幕、聊天、评论直接从池里复制，不重新下载。
+        终端读不了 Chrome 的登录时（报 not a bot），让 app 无界面跑：
+          open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB='scan:<频道或ID…>' --env CLIPKIT_JOB_LATEST=20 --env CLIPKIT_JOB_LOG=/tmp/scan.log
+        """)
+    @OptionGroup var common: Common
+    @Argument(help: "频道（@名字 / channel 链接，自动取直播列表）、播放列表、视频链接或 ID，可以混着给") var inputs: [String]
+    @Option(help: "频道 / 播放列表取最近几场") var latest = 20
+    @Option(help: "每场最多抓几条热门评论（0 = 不抓）") var comments = 1000
+    @Flag(help: "只列出要抓的，不下载") var dryRun = false
+
+    func run() throws {
+        let lib = common.library
+        let pool = Pool(sidecar: Sidecar(library: lib))
+        let ids = try pool.expand(inputs, latest: latest)
+        let todo = pool.pending(ids)
+        FileHandle.standardError.write(Data("共 \(ids.count) 场，已有 \(ids.count - todo.count)，要抓 \(todo.count)\n".utf8))
+        if dryRun { todo.forEach { print($0) }; return }
+        try pool.fetch(todo, comments: comments) { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        // 属性包装器不能直接赋值，按命令行重新解析一遍
+        var args = ids + ["--brief"]
+        if let r = common.root { args += ["--root", r] }
+        if common.json { args.append("--json") }
+        var t = try TriageCommand.parse(args)
+        try t.run()
+    }
+}

@@ -1,0 +1,19 @@
+用到哪个站的声效，就把对应那行贴进视频简介。
+文件名末尾的来源标记：_ポケサ = ポケットサウンド，_魔王魂 = 魔王魂。
+
+【必须写】ポケットサウンド（文件名末尾 _ポケサ）
+効果音：ポケットサウンド - @UCkcmg8yBpJk5I1fwu0sabJg
+
+【可选，作者希望写】魔王魂（文件名末尾 _魔王魂）
+効果音：魔王魂
+
+【必须写】OtoLogic（要自己去站上下，见 README）
+効果音：OtoLogic（https://otologic.jp）
+
+【不用写，想写也行】効果音ラボ / 効果音辞典 / Springin' Sound Stock / 小森平 / On-Jin
+効果音：効果音ラボ、効果音辞典、Springin' Sound Stock、無料効果音で遊ぼう！、On-Jin ～音人～
+
+省事的写法：每期都把下面这段整个贴上，不用管这期用了哪些。
+---
+効果音：ポケットサウンド - @UCkcmg8yBpJk5I1fwu0sabJg / 魔王魂 / OtoLogic（https://otologic.jp）/ 効果音ラボ / 効果音辞典 / Springin' Sound Stock / 無料効果音で遊ぼう！ / On-Jin ～音人～
+---
