@@ -6,7 +6,7 @@ import ClipCore
 ///
 ///     open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=comments:ID1,ID2 --env CLIPKIT_JOB_LOG=/tmp/job.log
 ///
-/// 支持：comments:<ID,…>（只抓评论，纯文字）。日志逐行写进 CLIPKIT_JOB_LOG，最后一行是 `done` 或 `failed: …`。
+/// 支持：comments:<ID,…>（只抓评论，纯文字）；scan:<…>（粗筛）；probe[:<ID>]（权限 / 代理 / 分段下载自检）；asr:<ID>:<起秒>-<止秒>（转写一段）。日志逐行写进 CLIPKIT_JOB_LOG，最后一行是 `done` 或 `failed: …`。
 @MainActor
 enum HeadlessJob {
     static func runIfRequested(_ model: AppModel) async {
@@ -67,6 +67,27 @@ enum HeadlessJob {
                     return false
                 }
             }
+            if parts.count == 2, parts[0] == "asr" {
+                // 转写一段：asr:<ID>:<起秒>-<止秒>，和 app 里 ⌘T 走同一条路（下载这段音频 → ASR → 合并）
+                let f = parts[1].split(separator: ":").map(String.init)
+                let r = f.count == 2 ? f[1].split(separator: "-").compactMap { Double($0) } : []
+                guard r.count == 2 else { log.write("failed: 要写成 asr:<ID>:<起秒>-<止秒>"); return false }
+                do {
+                    let last = Last()
+                    try sidecar.run(.asrRange(id: f[0], from: r[0], to: r[1])) { p in
+                        // 阶段变了才记，下载 / 识别的逐行刷新不记
+                        let key = p.stage + (p.fraction.map { String(format: " %.0f%%", $0 * 100) } ?? "")
+                        if last.swap(p.stage) != p.stage || p.stage.contains("重试") || p.detail.contains("重试") {
+                            log.write("\(key) \(p.detail.prefix(100))")
+                        }
+                    }
+                    log.write("done")
+                    return true
+                } catch {
+                    log.write("failed: \(error)")
+                    return false
+                }
+            }
             guard parts.count == 2, parts[0] == "comments" else { log.write("failed: 不认识的任务 \(spec)"); return false }
             do {
                 for id in parts[1].split(separator: ",").map(String.init) {
@@ -86,6 +107,11 @@ enum HeadlessJob {
         }.value
         _ = ok
         NSApp.terminate(nil)
+    }
+
+    final class Last: @unchecked Sendable {
+        let lock = NSLock(); var v = ""
+        func swap(_ n: String) -> String { lock.lock(); defer { lock.unlock() }; let o = v; v = n; return o }
     }
 
     final class Log: @unchecked Sendable {
