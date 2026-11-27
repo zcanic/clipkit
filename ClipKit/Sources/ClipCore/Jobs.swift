@@ -209,12 +209,8 @@ extension Sidecar {
                 onProgress(JobProgress(stage: stage, fraction: Double(k) / Double(plan.ranges.count), detail: "网络断了，第 \(n) 次重试：\(why)"))
             }) {
             try? FileManager.default.removeItem(at: dest)
-            try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
-                // 达芬奇对 H.264 最稳；没有再退到其他编码
-                "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b",
-                "--download-sections", "*\(r.start)-\(r.end)", "--force-keyframes-at-cuts",
-                "--merge-output-format", "mp4", "-o", dest.path, "https://www.youtube.com/watch?v=\(id)",
-            ], handle: handle) { line in
+            try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + Self.videoArgs(id: id, from: r.start, to: r.end, dest: dest),
+                           handle: handle) { line in
                 onProgress(JobProgress(stage: stage, fraction: Double(k) / Double(plan.ranges.count), detail: Self.shorten(line)))
             }
             }
@@ -240,6 +236,25 @@ extension Sidecar {
             "-f", "ba[ext=m4a]/ba", "--download-sections", "*60-70", "-o", out.path, "https://www.youtube.com/watch?v=\(id)",
         ], handle: JobHandle(), onLine: onLine)
         return ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? Int64) ?? 0
+    }
+
+    /// 下载割点片段的 yt-dlp 参数（达芬奇对 H.264 最稳；没有再退到其他编码）
+    static func videoArgs(id: String, from: Double, to: Double, dest: URL) -> [String] {
+        ["-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b",
+         "--download-sections", "*\(from)-\(to)", "--force-keyframes-at-cuts",
+         "--merge-output-format", "mp4", "-o", dest.path, "https://www.youtube.com/watch?v=\(id)"]
+    }
+
+    /// 自检：照「下载割点片段」的参数下 10 秒视频，返回时长和分辨率
+    public func probeVideoDownload(id: String, into dir: URL, onLine: @escaping @Sendable (String) -> Void) throws -> String {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out = dir.appendingPathComponent("probe.mp4")
+        try? FileManager.default.removeItem(at: out)
+        try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + Self.videoArgs(id: id, from: 60, to: 70, dest: out),
+                       handle: JobHandle(), onLine: onLine)
+        let info = try Probe.run(out)
+        let size = ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? Int64) ?? 0
+        return String(format: "%.2f 秒 %dx%d %d fps，%lld 字节", info.duration, info.width, info.height, info.fps, size)
     }
 
     /// 分段下载走 ffmpeg：中途断线自动重连，30 秒没数据就当断了（默认会一直挂着）

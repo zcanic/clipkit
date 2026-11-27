@@ -121,20 +121,28 @@ public struct StreamData: Sendable {
         return out
     }
 
-    /// 返回 ASR 台词和它覆盖的区间（每个文件：起始偏移 → 最后一条台词结束 + 2 秒）
+    /// 返回 ASR 台词和它覆盖的区间（每个文件：起始偏移 → 最后一条台词结束 + 2 秒）。
+    /// 几个文件时间上重叠时（比如先转了 25:00–26:00，后来又转了整个 0–30:00），重叠部分只用**最新**的那个文件，
+    /// 不然同一句会出现两遍；旧文件只留下新文件没覆盖到的台词。
     static func loadASR(_ dir: URL) -> ([Cue], [ClosedRange<Seconds>]) {
-        let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
-        var cues: [Cue] = []
-        var covered: [ClosedRange<Seconds>] = []
-        for name in files where name.hasSuffix(".ja.srt") {
+        let fm = FileManager.default
+        let files = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).compactMap { name -> (Double, [Cue], Date)? in
             // part_07200.ja.srt → 偏移 7200 秒
+            guard name.hasSuffix(".ja.srt") else { return nil }
             let stem = name.dropLast(".ja.srt".count)
+            let url = dir.appendingPathComponent(name)
             guard let us = stem.firstIndex(of: "_"), stem.hasPrefix("part_") || stem.hasPrefix("seg_"),
                   let off = Double(stem[stem.index(after: us)...]),
-                  let text = try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) else { continue }
-            let part = SRT.parse(text, offset: off)
-            cues += part
-            covered.append(off...max(off, (part.map(\.end).max() ?? off) + 2))
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date ?? .distantPast
+            return (off, SRT.parse(text, offset: off), date)
+        }.sorted { $0.2 > $1.2 }   // 新的在前
+        var cues: [Cue] = []
+        var covered: [ClosedRange<Seconds>] = []
+        for (off, part, _) in files {
+            let range = off...max(off, (part.map(\.end).max() ?? off) + 2)
+            cues += part.filter { c in !covered.contains { $0.contains(c.start) } }
+            covered.append(range)
         }
         return (cues.sorted { $0.start < $1.start }, covered)
     }

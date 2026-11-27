@@ -46,6 +46,12 @@ enum HeadlessJob {
                         }
                         log.write("分段下载：成功 \(size) 字节")
                     } catch { log.write("分段下载：失败 \(error)") }
+                    do {
+                        let r = try sidecar.probeVideoDownload(id: parts[1], into: dir) { line in
+                            if line.contains("ERROR") || line.contains("failed") { log.write("  " + line.prefix(160)) }
+                        }
+                        log.write("视频分段下载：成功 \(r)")
+                    } catch { log.write("视频分段下载：失败 \(error)") }
                 }
                 log.write("done")
                 return true

@@ -584,6 +584,23 @@ import Testing
     }
 }
 
+@Test func overlappingASRUsesNewestFile() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("asr-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // 旧：25:00 开始的一小段；新：0 开始的整段，覆盖了旧的
+    let old = dir.appendingPathComponent("seg_01500.ja.srt"), new = dir.appendingPathComponent("seg_00000.ja.srt")
+    try "1\n00:00:15,000 --> 00:00:16,000\n旧的一句\n\n".write(to: old, atomically: true, encoding: .utf8)
+    try "1\n00:25:15,000 --> 00:25:16,000\n新的一句\n\n2\n00:29:00,000 --> 00:29:01,000\n结尾\n\n".write(to: new, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: old.path)
+    let (cues, covered) = StreamData.loadASR(dir)
+    #expect(cues.map(\.text) == ["新的一句", "结尾"])
+    #expect(covered.count == 2)
+    // 反过来：小段更新，就用小段那一句
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: new.path)
+    #expect(StreamData.loadASR(dir).0.map(\.text) == ["旧的一句", "结尾"])
+}
+
 @Test func classifiesNetworkTimeout() {
     let log = """
     [download] Destination: /x/seg_00900.m4a
