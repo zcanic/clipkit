@@ -266,6 +266,7 @@ final class FullASRTracker: @unchecked Sendable {
         guard let e = parse(line), let stage = e["stage"] as? String else { return nil }
         switch stage {
         case "extract": return JobProgress(stage: "抽音轨", fraction: 0, detail: "")
+        case "load": return JobProgress(stage: "加载模型、识别第一块", fraction: 0.02, detail: "")
         case "asr": return JobProgress(stage: "识别", fraction: (e["progress"] as? Double).map { $0 * 0.9 }, detail: "")
         case "align": return JobProgress(stage: "对齐时间戳", fraction: 0.92, detail: "")
         case "done": return JobProgress(stage: "完成", fraction: 1, detail: "\(e["cues"] ?? 0) 条字幕")
@@ -285,7 +286,7 @@ final class FullASRTracker: @unchecked Sendable {
             let start = (e["start"] as? Double) ?? Double((e["start"] as? Int) ?? 0)
             return JobProgress(stage: "第 \(index)/\(total) 段", fraction: Double(index - 1) / Double(total),
                                detail: "从 \(TimeFormat.hms(start)) 开始")
-        case "asr", "align", "extract":
+        case "asr", "align", "extract", "load":
             let inner = Self.single(line)?.fraction ?? 0
             return JobProgress(stage: "第 \(index)/\(total) 段", fraction: (Double(index - 1) + inner) / Double(total), detail: Self.single(line)?.stage ?? "")
         case "merged":

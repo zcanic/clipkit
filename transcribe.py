@@ -99,6 +99,10 @@ def main() -> int:
     # 延迟导入：--help 时不用加载 MLX
     from mlx_qwen3_asr import transcribe
     from mlx_qwen3_asr.writers import group_subtitle_segments
+    # MLX 默认把用过的显存全留着当缓存：16 GB 的机器上峰值实测 11.9 GB，挤进 swap 后看着像卡死。
+    # 限 1 GB 缓存后峰值 8.9 GB，结果和速度不变（11-27，5 分钟音频）
+    import mlx.core as mx
+    mx.set_cache_limit(int(float(os.environ.get("CLIPKIT_MLX_CACHE_GB", "1")) * (1 << 30)))
 
     context = load_context(args.context)
     with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +112,7 @@ def main() -> int:
         extract_audio(src, wav)
 
         print(f"[2/3] 转写 + 对齐（{args.model}；首次运行会下载模型）", flush=True)
+        emit(stage="load")   # 加载两个模型 + 第一块要十几秒，期间没有别的进度
         t0 = time.time()
         result = transcribe(
             str(wav),
