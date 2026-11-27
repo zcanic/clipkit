@@ -160,4 +160,4 @@ CLIPKIT_SNAPSHOT=/tmp/snap CLIPKIT_SNAPSHOT_STREAM=8Me2smZujGY ClipKit/build/Cli
 2. 翻译流程：LLM 中文初稿（按块，带上下文和弹幕），人在块编辑器里逐条校。
 3. P6：MCP 服务 + 内嵌 agent 面板（让 agent 读 digest / 改 cut / 写译稿）。
 4. 块卡片行可折叠、长度估算统一、法语 CC（后期）。
-- （11-27）yt-dlp 稳健性：①「Requested format is not available」= YouTube 改了 n 验证、旧 yt-dlp 只拿到缩略图 → 自动识别（`Failure.outdated`），用 uv 升级 yt-dlp + yt-dlp-ejs 后重试一次（6 小时节流），`clipkit ytdlp --update/--check <ID>`；② app 分段下载超时 = ffmpeg 不读系统代理 → `Sidecar.systemProxyEnv` 补代理变量 + 网络错误重试 3 次（`Failure.network`、`retryingNetwork`）+ ffmpeg 重连参数。已用 CLI 在去掉代理变量的环境下验证（降级→自动升级取到直链；20 秒分段下载成功）；app 里还没点过。
+- （11-27）yt-dlp 稳健性：①「Requested format is not available」= YouTube 改了 n 验证、旧 yt-dlp 只拿到缩略图 → 自动识别（`Failure.outdated`），用 uv 升级 yt-dlp + yt-dlp-ejs 后重试一次（6 小时节流），`clipkit ytdlp --update/--check <ID>`；② app 分段下载超时 = ffmpeg 只认小写 `http_proxy`，app 环境里只有大写的 → `Sidecar.systemProxyEnv` 补齐大小写（`CLIPKIT_JOB=probe:<ID>` 在 app 环境里实测通过） + 网络错误重试 3 次（`Failure.network`、`retryingNetwork`）+ ffmpeg 重连参数。已用 CLI 在去掉代理变量的环境下验证（降级→自动升级取到直链；20 秒分段下载成功）；app 里还没点过。

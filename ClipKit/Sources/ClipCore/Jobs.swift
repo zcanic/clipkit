@@ -231,6 +231,17 @@ extension Sidecar {
         onProgress(JobProgress(stage: "完成", fraction: 1, detail: plan.ranges.isEmpty ? "素材都已齐全" : "\(plan.ranges.count) 个文件"))
     }
 
+    /// 自检：用和「转写一段」完全一样的参数下 10 秒音频到 `dir`，返回文件大小。给 app 的无界面 probe 用
+    public func probeSectionDownload(id: String, into dir: URL, onLine: @escaping @Sendable (String) -> Void) throws -> Int64 {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out = dir.appendingPathComponent("probe.m4a")
+        try? FileManager.default.removeItem(at: out)
+        try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
+            "-f", "ba[ext=m4a]/ba", "--download-sections", "*60-70", "-o", out.path, "https://www.youtube.com/watch?v=\(id)",
+        ], handle: JobHandle(), onLine: onLine)
+        return ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? Int64) ?? 0
+    }
+
     /// 分段下载走 ffmpeg：中途断线自动重连，30 秒没数据就当断了（默认会一直挂着）
     static let sectionArgs = ["--downloader-args",
                               "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 10 -rw_timeout 30000000"]

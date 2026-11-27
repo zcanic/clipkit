@@ -594,7 +594,14 @@ import Testing
     """
     guard case .network(let why)? = Sidecar.classify(log, browser: nil) else { Issue.record("没认成网络问题"); return }
     #expect(!why.contains("sig="))
-    #expect(Sidecar.systemProxyEnv(["HTTPS_PROXY": "http://x:1"]).isEmpty)
+    // launchd 只给了大写的：要补上 ffmpeg 认的小写
+    let add = Sidecar.systemProxyEnv(["HTTPS_PROXY": "http://x:1", "NO_PROXY": "localhost"], system: [:])
+    #expect(add["http_proxy"] == "http://x:1" && add["https_proxy"] == "http://x:1" && add["no_proxy"] == "localhost")
+    #expect(add["HTTPS_PROXY"] == nil)
+    // 什么都没有：用系统设置
+    let sys = Sidecar.systemProxyEnv([:], system: ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 1082])
+    #expect(sys["http_proxy"] == "http://127.0.0.1:1082")
+    #expect(Sidecar.systemProxyEnv([:], system: [:]).isEmpty)
 }
 
 @Test func classifiesOutdatedYtdlp() {

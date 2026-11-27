@@ -17,7 +17,7 @@ enum HeadlessJob {
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         let ok: Bool = await Task.detached {
             let log = Log(url: logURL)
-            if spec == "probe" {
+            if spec == "probe" || parts.first == "probe" {
                 // 权限自检：app 本身能不能读 Chrome 的数据夹；它起的子进程能不能
                 log.write("app 读 chrome：\(Sidecar.canReadBrowserData("chrome").map { $0 ? "能" : "不能" } ?? "没装")")
                 let p = Process()
@@ -28,6 +28,25 @@ enum HeadlessJob {
                 let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 log.write("子进程 ls：\(p.terminationStatus == 0 ? "能（\(out.split(separator: "\n").count) 项）" : "不能：" + out.prefix(120))")
                 log.write("bundle \(Bundle.main.bundlePath)")
+                // 网络自检：自己的环境里有没有代理变量、从系统设置补到了什么，子进程（和 ffmpeg 一样不读系统代理的 curl）能不能连上视频服务器
+                let env = ProcessInfo.processInfo.environment
+                log.write("环境里的代理：\(env.filter { $0.key.lowercased().hasSuffix("_proxy") }.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "))")
+                log.write("补上的代理：\(Sidecar.systemProxyEnv(env)["https_proxy"] ?? "无")")
+                final class Out: @unchecked Sendable { var s = "" }
+                let tail = Out()
+                log.write("给子进程补的：\(Sidecar.systemProxyEnv(env).keys.sorted().joined(separator: " "))")
+                let code = (try? Sidecar.run(URL(fileURLWithPath: "/usr/bin/curl"), ["-s", "-o", "/dev/null", "-m", "12", "-w", "%{http_code} %{time_total}s",
+                                                                                   "https://rr1---sn-n4v7snls.googlevideo.com/generate_204"]) { tail.s += $0 }) ?? -1
+                log.write("子进程连 googlevideo：exit \(code) \(tail.s)")
+                // probe:<ID>：照「转写一段」的参数真下 10 秒音频（ffmpeg 分段下载，最容易被代理坑）
+                if parts.count == 2, let dir = logURL?.deletingLastPathComponent().appendingPathComponent("probe-\(parts[1])") {
+                    do {
+                        let size = try sidecar.probeSectionDownload(id: parts[1], into: dir) { line in
+                            if line.contains("ERROR") || line.contains("failed") || line.contains("Destination") { log.write("  " + line.prefix(160)) }
+                        }
+                        log.write("分段下载：成功 \(size) 字节")
+                    } catch { log.write("分段下载：失败 \(error)") }
+                }
                 log.write("done")
                 return true
             }

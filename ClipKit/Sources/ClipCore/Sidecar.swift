@@ -73,24 +73,33 @@ public struct Sidecar: Sendable {
         return p.terminationStatus
     }
 
-    /// 系统设置里的 HTTP(S) 代理 → http_proxy 等环境变量。已经有代理变量就不动。
-    static func systemProxyEnv(_ env: [String: String]) -> [String: String] {
-        let keys = ["http_proxy", "https_proxy", "all_proxy"]
-        if env.keys.contains(where: { keys.contains($0.lowercased()) }) { return [:] }
-        #if canImport(CFNetwork)
-        guard let d = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return [:] }
-        func proxy(_ kind: String) -> String? {
-            guard (d["\(kind)Enable"] as? Int) == 1, let host = d["\(kind)Proxy"] as? String, !host.isEmpty else { return nil }
-            return "http://\(host)" + ((d["\(kind)Port"] as? Int).map { ":\($0)" } ?? "")
+    /// 给子进程的代理变量。ffmpeg 只认小写的 `http_proxy`（https 也用它），而 launchd / 很多代理软件只设大写的
+    /// `HTTPS_PROXY`：已有的变量大小写都补齐；一个都没有就从系统设置里读。返回要补上的键值，已有的不覆盖。
+    public static func systemProxyEnv(_ env: [String: String], system: [String: Any]? = nil) -> [String: String] {
+        func existing(_ name: String) -> String? {
+            env.first { $0.key.lowercased() == name && !$0.value.isEmpty }?.value
         }
-        guard let url = proxy("HTTPS") ?? proxy("HTTP") else { return [:] }
-        var out = ["http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url]
-        let skip = ["localhost", "127.0.0.1", "::1", ".local"] + ((d["ExceptionsList"] as? [String]) ?? []).filter { !$0.contains("/") && !$0.contains("*") }
-        out["no_proxy"] = skip.joined(separator: ","); out["NO_PROXY"] = out["no_proxy"]
+        var url = existing("https_proxy") ?? existing("http_proxy") ?? existing("all_proxy").flatMap { $0.hasPrefix("http") ? $0 : nil }
+        var skip = existing("no_proxy")
+        if url == nil {
+            #if canImport(CFNetwork)
+            let d = system ?? (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
+            #else
+            let d = system ?? [:]
+            #endif
+            func proxy(_ kind: String) -> String? {
+                guard (d["\(kind)Enable"] as? Int) == 1, let host = d["\(kind)Proxy"] as? String, !host.isEmpty else { return nil }
+                return "http://\(host)" + ((d["\(kind)Port"] as? Int).map { ":\($0)" } ?? "")
+            }
+            url = proxy("HTTPS") ?? proxy("HTTP")
+            skip = (["localhost", "127.0.0.1", "::1", ".local"]
+                    + ((d["ExceptionsList"] as? [String]) ?? []).filter { !$0.contains("/") && !$0.contains("*") }).joined(separator: ",")
+        }
+        guard let url else { return [:] }
+        var out: [String: String] = [:]
+        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] where env[k] == nil { out[k] = url }
+        if let skip { for k in ["no_proxy", "NO_PROXY"] where env[k] == nil { out[k] = skip } }
         return out
-        #else
-        return [:]
-        #endif
     }
 
     public enum Failure: Error, CustomStringConvertible {
