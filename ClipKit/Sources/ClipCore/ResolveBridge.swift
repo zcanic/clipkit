@@ -451,36 +451,87 @@ def srt_frames(path, tfps):
 
 TAG = "ClipKit 字幕"
 
+def alive(it):
+    """达芬奇放失败时返回的对象上，方法全是 None（调用就是 'NoneType' object is not callable）"""
+    try:
+        return it is not None and callable(getattr(it, "GetUniqueId", None)) and bool(it.GetUniqueId())
+    except Exception:
+        return False
+
 def text_tool(it):
-    comp = it.GetFusionCompByIndex(1) if it.GetFusionCompCount() else None
-    return comp.FindToolByID("TextPlus") if comp else None
+    try:
+        if not alive(it): return None
+        comp = it.GetFusionCompByIndex(1) if it.GetFusionCompCount() else None
+        return comp.FindToolByID("TextPlus") if comp else None
+    except Exception:
+        return None
+
+def make_current(tl):
+    """AppendToTimeline 放到的是达芬奇「当前」时间线：送的过程中用户点了别的时间线，就会放错地方。每批放之前都切回来"""
+    want = tl.GetUniqueId()
+    for _ in range(5):
+        cur = project.GetCurrentTimeline()
+        if cur and cur.GetUniqueId() == want: return True
+        project.SetCurrentTimeline(tl); time.sleep(0.1)
+    return False
+
+CHUNK = 40   # 一批多少句：用户中途切时间线，最多影响这一批（核对后删掉重放）
 
 def add_text(tl, start, tt, cues, style=None):
     """把 cues 放到 tt["track"]；style = 去掉了文字和时长的 .setting（照着它的样式），None 用默认字体。返回放对了几句"""
     if not cues: return 0
     tpl = get_template()
+    make_current(tl)
     while tl.GetTrackCount("video") < tt["track"]: tl.AddTrack("video")
     if not tl.GetTrackName("video", tt["track"]) or tl.GetTrackName("video", tt["track"]).startswith("视频"):
         tl.SetTrackName("video", tt["track"], tt["name"])
-    # endFrame 按开区间算：片段时长 = endFrame - startFrame
-    infos = [{"mediaPoolItem": tpl, "startFrame": 0, "endFrame": z - a, "trackIndex": tt["track"],
-              "recordFrame": start + a, "mediaType": 1} for a, z, _ in cues]
-    got = mp.AppendToTimeline(infos) or []
-    placed = 0
-    for it, (a, z, text) in zip(got, cues):
-        tool = text_tool(it)
-        if not tool: continue
-        # 打个记号：刷新字幕时只动 ClipKit 放的片段
-        names = it.GetFusionCompNameList() or []
-        if names and TAG not in names: it.RenameFusionCompByName(names[0], TAG)
-        if style:
-            tool.LoadSettings(style)
-        else:
-            tool.SetInput("Font", tt["font"]); tool.SetInput("Style", tt["style"])
-            tool.SetInput("Size", tt["size"]); tool.SetInput("Center", {1: 0.5, 2: tt["y"], 3: 0})
-        tool.SetInput("StyledText", text)
-        if it.GetStart() == start + a and it.GetEnd() == start + z and it.GetTrackTypeAndIndex() == ["video", tt["track"]]:
-            placed += 1
+    placed, todo, warned = 0, list(cues), False
+    tid = tl.GetUniqueId()
+    for attempt in range(4):   # 没放上的（被切走、被拒）再放，每轮多等一会儿
+        if attempt: time.sleep(0.5 * attempt)
+        failed = []
+        for k in range(0, len(todo), CHUNK):
+            part = todo[k:k + CHUNK]
+            if not make_current(tl):
+                failed += part; continue
+            # endFrame 按开区间算：片段时长 = endFrame - startFrame
+            infos = [{"mediaPoolItem": tpl, "startFrame": 0, "endFrame": z - a, "trackIndex": tt["track"],
+                      "recordFrame": start + a, "mediaType": 1} for a, z, _ in part]
+            got = mp.AppendToTimeline(infos) or []
+            cur = project.GetCurrentTimeline()
+            # 放之前、放之后当前时间线都是它，就是放在它上面了；中途被切过才去读轨道核对（整条轨读一遍要好几百毫秒）
+            mine = None if cur and cur.GetUniqueId() == tid else \
+                {x.GetUniqueId() for x in (tl.GetItemListInTrack("video", tt["track"]) or []) if alive(x)}
+            stray = []
+            for n, (a, z, text) in enumerate(part):
+                it = got[n] if n < len(got) else None
+                ok = alive(it) and (mine is None or it.GetUniqueId() in mine) and it.GetStart() == start + a and it.GetEnd() == start + z \
+                    and it.GetTrackTypeAndIndex() == ["video", tt["track"]]
+                tool = text_tool(it) if ok else None
+                if not tool:
+                    if alive(it) and mine is not None and it.GetUniqueId() not in mine: stray.append(it)
+                    failed.append((a, z, text)); continue
+                try:
+                    # 打个记号：刷新字幕时只动 ClipKit 放的片段
+                    names = it.GetFusionCompNameList() or []
+                    if names and TAG not in names: it.RenameFusionCompByName(names[0], TAG)
+                    if style:
+                        tool.LoadSettings(style)
+                    else:
+                        tool.SetInput("Font", tt["font"]); tool.SetInput("Style", tt["style"])
+                        tool.SetInput("Size", tt["size"]); tool.SetInput("Center", {1: 0.5, 2: tt["y"], 3: 0})
+                    tool.SetInput("StyledText", text)
+                    placed += 1
+                except Exception:
+                    failed.append((a, z, text))
+            if stray:
+                # 放到了用户中途点开的那条时间线上：删掉（不波纹），这几句下一轮重放
+                if cur and cur.GetUniqueId() != tid: cur.DeleteClips(stray, False)
+                if not warned:
+                    print("WARN 送的过程中达芬奇切到了别的时间线，放错的已删掉重放；送完之前别点别的时间线", flush=True); warned = True
+        todo = failed
+        if not todo: break
+    make_current(tl)
     return placed
 
 def place_text(tl, start, tfps, tt):
@@ -499,7 +550,7 @@ def put_subtitles(tl, srt, name):
     got = mp.ImportMedia([copy]) or []
     if got:
         if tl.GetTrackCount("subtitle") == 0: tl.AddTrack("subtitle")
-        if not (tl.GetItemListInTrack("subtitle", 1) or []):
+        if not (tl.GetItemListInTrack("subtitle", 1) or []) and make_current(tl):
             mp.AppendToTimeline(got[:1])
         items = tl.GetItemListInTrack("subtitle", 1) or []
         subs = len(items)
