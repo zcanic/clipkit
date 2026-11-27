@@ -285,11 +285,11 @@ struct CutCommand: ParsableCommand {
             let (s, cut) = try CutCommand.load(common, id)
             if common.json { return try emit(cut) }
             print(cut.markdown())
-            let est = Tighten.estimate(cut, transcript: s.transcript)
+            let est = Speech.estimate(cut, stream: s)
             print("紧缩空档（>4 秒的停顿只留 1 秒）后约 \(TimeFormat.hms(est))")
             for seg in cut.enabled {
-                let g = Tighten.gaps(in: seg, transcript: s.transcript)
-                print("  \(seg.id) \(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(Tighten.estimate(seg, transcript: s.transcript)))  空档 \(g.count) 处")
+                let g = Tighten.gaps(in: seg, transcript: Speech.cues(for: seg, stream: s))
+                print("  \(seg.id) \(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(Speech.estimate(seg, stream: s)))  空档 \(g.count) 处")
             }
         }
     }

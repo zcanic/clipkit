@@ -130,7 +130,7 @@ struct RootView: View {
                 // 长度只是读数，不是按钮：单独一项、不套玻璃底，和左边的切换、右边的按钮各隔开
                 ToolbarSpacer(.fixed)
                 ToolbarItem {
-                    CutLength(total: c.total, estimate: model.loaded.map { Tighten.estimate(c, transcript: $0.data.transcript) })
+                    CutLength(total: c.total, estimate: model.loaded.map { Speech.estimate(c, stream: $0.data) })
                         .padding(.horizontal, 6)
                 }
                 .sharedBackgroundVisibility(.hidden)

@@ -55,12 +55,28 @@ enum Workspace: String, CaseIterable, Identifiable {
 final class AppModel {
     let library: Library
     var streams: [StreamSummary] = []
-    var selectedID: String? { didSet { if selectedID != oldValue { open(selectedID) } } }
+    var selectedID: String? {
+        didSet {
+            guard selectedID != oldValue else { return }
+            if let selectedID { Self.remember(selectedID, "lastStream") }
+            open(selectedID)
+        }
+    }
+
+    /// 上次关掉时开着的场次 / 页面 / 块：下次启动接着来。无界面任务、截图、测速时不记（它们会随便切）
+    static let remembers = !ProcessInfo.processInfo.environment.keys.contains {
+        $0 == "CLIPKIT_JOB" || $0.hasPrefix("CLIPKIT_SNAPSHOT") || $0.hasPrefix("CLIPKIT_BENCH")
+    }
+    static func remember(_ value: String, _ key: String) {
+        if remembers { UserDefaults.standard.set(value, forKey: key) }
+    }
+    static func recalled(_ key: String) -> String? { remembers ? UserDefaults.standard.string(forKey: key) : nil }
     var loaded: LoadedStream?
     var loading = false
     var workspace: Workspace = .scout {
         didSet {
             guard workspace != oldValue else { return }
+            Self.remember(workspace.rawValue, "lastWorkspace")
             // 停播、交焦点、打开字幕块放到这一帧之后：切页那一帧只翻 isHidden
             let old = oldValue, ws = workspace
             DispatchQueue.main.async { [weak self] in self?.afterSwitch(from: old, to: ws) }
@@ -86,6 +102,7 @@ final class AppModel {
     var cutSelection: String? {
         didSet {
             guard let id = cutSelection, id != oldValue else { return }
+            if let s = selectedID { Self.remember(id, "lastBlock.\(s)") }
             if previewingCut { cutPreview.seek(toBlock: id) }
             // 剪辑页下半部分就是这一块的字幕编辑器
             subs.open(id)
@@ -149,7 +166,9 @@ final class AppModel {
         }
         refresh()
         jobs.onFinished = { [weak self] item in self?.jobFinished(item) }
-        selectedID = streams.first?.id
+        if let w = Self.recalled("lastWorkspace").flatMap(Workspace.init(rawValue:)) { workspace = w }
+        let last = Self.recalled("lastStream")
+        selectedID = streams.first { $0.id == last }?.id ?? streams.first?.id
         open(selectedID)
     }
 

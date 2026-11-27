@@ -66,8 +66,8 @@ struct EpisodeBar: View {
     private let target: (Seconds, Seconds) = (11 * 60, 24 * 60)
 
     var body: some View {
-        let tr = model.loaded?.data.transcript ?? []
-        let parts = cut.enabled.map { ($0, Tighten.estimate($0, transcript: tr)) }
+        let data = model.loaded?.data
+        let parts = cut.enabled.map { seg in (seg, data.map { Speech.estimate(seg, stream: $0) } ?? Tighten.estimate(seg, transcript: [])) }
         let total = parts.reduce(0) { $0 + $1.1 }
         // 刻度至少到 24 分钟：短了看得出空着多少，长了看得出超出多少
         let scale = max(total, target.1) * 1.02
@@ -236,7 +236,7 @@ struct BlockCards: View {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(cut.segments) { seg in
                         BlockCard(model: model, seg: seg, selected: seg.id == model.cutSelection,
-                                  estimate: model.loaded.map { Tighten.estimate(seg, transcript: $0.data.transcript) },
+                                  estimate: model.loaded.map { Speech.estimate(seg, stream: $0.data) },
                                   width: cardWidth)
                             .id(seg.id)
                             .overlay(alignment: .leading) {

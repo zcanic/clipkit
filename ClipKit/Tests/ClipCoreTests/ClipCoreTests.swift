@@ -584,6 +584,30 @@ import Testing
     }
 }
 
+@Test func gapsFollowBlockSubtitles() {
+    let seg = CutSegment(id: "A", start: 0, end: 60, title: "")
+    // 原始台词：0–10 有话，10–30 空档，30–40 有话，40–60 空档
+    let base = [Cue(start: 0, end: 10, text: "あ"), Cue(start: 30, end: 40, text: "い")]
+    func gaps(_ doc: SubtitleDoc?) -> [ClosedRange<Seconds>] { Tighten.gaps(in: seg, transcript: Speech.cues(for: seg, base: base, doc: doc)) }
+    #expect(gaps(nil) == [10...30, 40...60])
+    // 在 10–30 的空档里手加一句（只有中文）→ 那段不再整个是空档
+    let added = SubtitleDoc(streamID: "x", blockID: "A", blockStart: 0, blockEnd: 60, cues: [
+        SubCue(start: 0, end: 10, asr: "あ"), SubCue(start: 18, end: 21, asr: "", zh: "手加的"), SubCue(start: 30, end: 40, asr: "い"),
+    ])
+    #expect(gaps(added) == [10...18, 21...30, 40...60])
+    // 删掉 30–40 那句 → 10 秒之后全是空档；文字全空的句子也不算有人说话
+    let removed = SubtitleDoc(streamID: "x", blockID: "A", blockStart: 0, blockEnd: 60, cues: [
+        SubCue(start: 0, end: 10, asr: "あ"), SubCue(start: 30, end: 40, asr: " ", ja: "", zh: ""),
+    ])
+    #expect(gaps(removed) == [10...60])
+    // 块后来拉长到 60，但字幕文件只覆盖 0–35：35 之后照旧用原始台词（30–40 那句在 35 之后的部分还算有人说话，不会凭空多出空档）
+    let short = SubtitleDoc(streamID: "x", blockID: "A", blockStart: 0, blockEnd: 35, cues: [SubCue(start: 0, end: 10, asr: "あ")])
+    #expect(gaps(short) == [10...35, 40...60])
+    // 别的块的字幕文件不算
+    let other = SubtitleDoc(streamID: "x", blockID: "B", blockStart: 0, blockEnd: 60, cues: [])
+    #expect(gaps(other) == [10...30, 40...60])
+}
+
 @Test func overlappingASRUsesNewestFile() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("asr-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

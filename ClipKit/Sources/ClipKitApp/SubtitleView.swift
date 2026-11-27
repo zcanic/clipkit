@@ -390,7 +390,7 @@ struct BlockHeader: View {
             let rs = model.subs?.removals.filter(\.removes) ?? []
             let manual = rs.filter { $0.kind == .manual }.count
             HStack(spacing: 8) {
-                let est = Tighten.estimate(seg, transcript: s.data.transcript)
+                let est = Speech.estimate(seg, stream: s.data, doc: model.subs?.doc)
                 Text("\(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(est))")
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     .contentTransition(.numericText(value: est))

@@ -8,8 +8,12 @@ extension AppModel {
         guard let s = loaded else { cut = nil; return }
         cut = Cut.load(from: s.data.dir) ?? Cut(streamID: s.data.id, title: AppModel.shortTitle(s.data.info.title))
         cutStamp = Self.mtime(Cut.url(s.data.dir))
-        if cutSelection == nil || !(cut?.segments.contains { $0.id == cutSelection } ?? false) {
-            cutSelection = cut?.segments.first?.id
+        // 这一场上次停在哪一块（块还在的话）；换场时不沿用上一场的块名
+        let ids = cut?.segments.map(\.id) ?? []
+        if let last = Self.recalled("lastBlock.\(s.data.id)"), ids.contains(last) {
+            if cutSelection != last { cutSelection = last }
+        } else if cutSelection == nil || !ids.contains(cutSelection!) {
+            cutSelection = ids.first
         }
     }
 

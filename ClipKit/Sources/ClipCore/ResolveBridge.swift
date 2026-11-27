@@ -181,7 +181,7 @@ public enum ResolveBridge {
         let x = tight ? r.tightFCPXML : r.fcpxml
         let base = x.deletingPathExtension()
         let fps = MediaManifest.load(from: stream.dir).files.first?.fps ?? 60
-        let clips = Timeline.clips(cut: cut, transcript: stream.transcript, tighten: tight, fps: fps)
+        let clips = Timeline.clips(cut: cut, transcript: Speech.transcript(cut: cut, stream: stream), tighten: tight, fps: fps)
         let text = items(r, title: "", full: !tight, tight: tight, subs: .tracks).first?.textTracks ?? []
         return RefreshTarget(timeline: timeline, mode: mode, srt: base.appendingPathExtension("srt").path,
                              bothSRT: base.appendingPathExtension("both.srt").path, textTracks: text,

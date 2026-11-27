@@ -255,7 +255,7 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
 
     /// 成片时间线上的 SRT（完整版）
     public static func timelineSRT(cut: Cut, stream: StreamData, lang: Language, fps: Int = 60) -> String {
-        timelineSRT(clips: Timeline.clips(cut: cut, transcript: stream.transcript, tighten: false, fps: fps), cut: cut, stream: stream, lang: lang)
+        timelineSRT(clips: Timeline.clips(cut: cut, transcript: Speech.transcript(cut: cut, stream: stream), tighten: false, fps: fps), cut: cut, stream: stream, lang: lang)
     }
 
     /// 按时间线片段（完整版或紧缩版）平移字幕。没有字幕文件的块，用台词初稿顶上（只有日语）。

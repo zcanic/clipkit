@@ -181,14 +181,16 @@ public enum ResolveExport {
         let video = stream.dir.appendingPathComponent("video")
         var urls: [URL] = []
         var durations: [Seconds] = []
+        // 切空档看各块的字幕（手加 / 删掉的句子都算），不只看原始台词
+        let speech = Speech.transcript(cut: cut, stream: stream)
         for tight in [false, true] {
             let base = "\(stream.id)_cut" + (tight ? "_tight" : "")
-            let clips = Timeline.clips(cut: cut, transcript: stream.transcript, tighten: tight, fps: fps)
+            let clips = Timeline.clips(cut: cut, transcript: speech, tighten: tight, fps: fps)
             let xml = fcpxml(cut: cut, clips: clips, manifest: manifest, videoDir: video, title: cut.title + (tight ? "（紧缩）" : ""),
-                             transcript: tight ? [] : stream.transcript)
+                             transcript: tight ? [] : speech)
             let u = out.appendingPathComponent("\(base).fcpxml")
             try xml.write(to: u, atomically: true, encoding: .utf8)
-            let marks = Timeline.markers(cut: cut, clips: clips, transcript: tight ? [] : stream.transcript)
+            let marks = Timeline.markers(cut: cut, clips: clips, transcript: tight ? [] : speech)
             let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
             try enc.encode(marks).write(to: out.appendingPathComponent("\(base).markers.json"), options: .atomic)
             // 有字幕文件的块用校对/翻译后的字幕（中文优先），没有的用台词初稿

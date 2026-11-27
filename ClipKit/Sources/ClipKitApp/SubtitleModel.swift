@@ -293,14 +293,15 @@ final class SubtitleEditor {
 
     // MARK: 块内剪切（写回割点表，导出 / 成片 / 长度估算都会跟着变）
 
-    @ObservationIgnored private var removalCache: (CutSegment, Int, [Tighten.Removal])?
+    @ObservationIgnored private var removalCache: (CutSegment, Int, SubtitleDoc?, [Tighten.Removal])?
 
-    /// 这一块里的空档和手动剪切（包括被「留着」的空档）
+    /// 这一块里的空档和手动剪切（包括被「留着」的空档）。空档按正在编辑的字幕算：加一句、删一句、拖起止，斜纹马上跟着变
     var removals: [Tighten.Removal] {
-        guard let seg = block, let tr = app?.loaded?.data.transcript else { return [] }
-        if let (s, n, r) = removalCache, s == seg, n == tr.count { return r }
-        let r = Tighten.removals(seg, transcript: tr)
-        removalCache = (seg, tr.count, r)
+        guard let seg = block, let data = app?.loaded?.data else { return [] }
+        let d = doc?.blockID == seg.id ? doc : nil
+        if let (s, n, cd, r) = removalCache, s == seg, n == data.transcript.count, cd == d { return r }
+        let r = Tighten.removals(seg, transcript: Speech.cues(for: seg, stream: data, doc: d))
+        removalCache = (seg, data.transcript.count, d, r)
         return r
     }
 

@@ -33,7 +33,7 @@ public enum CutPreview {
         let missing = cut.enabled.filter { manifest.covering($0.start, $0.end) == nil }.map(\.id)
         guard missing.isEmpty else { throw Missing(ids: missing) }
         let fps = manifest.files.first?.fps ?? 60
-        let clips = Timeline.clips(cut: cut, transcript: stream.transcript, tighten: tight, fps: fps)
+        let clips = Timeline.clips(cut: cut, transcript: Speech.transcript(cut: cut, stream: stream), tighten: tight, fps: fps)
 
         let comp = AVMutableComposition()
         let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
