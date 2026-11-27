@@ -104,6 +104,8 @@ clipkit add <ID>                               # 看中了转成正式侦察：�
 - **抓评论要用 app 的登录**：终端里的 clipkit 读不了 Chrome（macOS 隐私保护），会被 YouTube 拦成「not a bot」。让 app 无界面跑：`open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=comments:ID1,ID2 --env CLIPKIT_JOB_LOG=/tmp/job.log`；或 app 里「转写 › 抓评论」。权限自检：`CLIPKIT_JOB=probe`。
 - 实测（8Me2smZujGY，已手工剪过）：前 10 个峰有 6 个落在手选的块里（块只占全场 14%）；3 个候选段里两段几乎就是块 C、块 D。块 A（08:18）没抓到。
 
+- 11-27 踩坑：终端里的 `clipkit scan` 用的是 `cookies.txt`，过期了 yt-dlp **不报错**——聊天和评论照样抓得到，但播放页拿不到（没有时长、没有自动字幕），粗筛结果全是残的。现在抓完一场先查 info 里有没有时长，没有就删掉这场、按登录过期报错。遇到这个就照帮助里的办法让 app 无界面跑（读 Chrome 的登录）。
+
 ## ② 整场转写
 
 ```bash
@@ -167,6 +169,10 @@ clipkit add <ID>                               # 看中了转成正式侦察：�
 - Python 3.12 虚拟环境：`.venv`（用 uv 建；系统的 3.14 对 MLX 太新）
 - 安装：`uv pip install --python .venv/bin/python "mlx-qwen3-asr[aligner]" "yt-dlp[default]"`
 - yt-dlp 用 Node 运行 YouTube 的 JS 验证（`--js-runtimes node`）；YouTube 一改接口就失效，先升级：`uv pip install --python .venv/bin/python -U "yt-dlp[default]"`
+  - 现在会**自动升级**：yt-dlp 的输出里有「challenge solving failed」/「Only images are available」（症状：预览报「Requested format is not available」、下载拿不到视频）就认成「yt-dlp 过时」，用 uv 升级 yt-dlp + yt-dlp-ejs 再试一次（6 小时内最多自动升一次，记在 `.venv/.clipkit-ytdlp-update`）。预览、下载素材、转写都走这条。升级后还不行，多半是 yt-dlp 还没跟上，等一两天。
+  - `clipkit ytdlp` 看版本，`--update` 手动升，`--check <ID>` 试取一场的预览直链。11-27 实测：从 2026.10.26 降级后 `--check` 自动升到 2026.11.23 并取到直链，25 秒。
+  - **代理**（11-27）：这台机器走系统代理 127.0.0.1:1082，直连 googlevideo 超时。Python 版 yt-dlp 在 macOS 上自己读系统代理，所以元数据、整场音频都正常；但「分段下载」（`--download-sections`，转写一段、下载割点片段）交给 ffmpeg，ffmpeg 不读系统代理，从 Finder 启动的 app 又没有 `http_proxy` 环境变量 → 「Connection to tcp://…googlevideo.com:443 failed: Operation timed out」/「ffmpeg exited with code 196」。现在 `Sidecar.run` 没有代理变量时从系统设置读出来补上；分段下载另加 ffmpeg 断线重连、30 秒无数据超时，网络类错误（超时 / 被重置 / 连不上）自动重试 3 次（等 5、10 秒）。终端里有 `HTTPS_PROXY` 所以 CLI 一直没事——测 app 的行为要 `env -u HTTP_PROXY -u HTTPS_PROXY …`。
+  - 以前错误摘要只留 ERROR 行、输出尾巴只留 8 行，真正的原因（WARNING 里的 n 验证失败）被截掉了；现在留 40 行，按 WARNING 分类。
 
 ## 脚本
 
@@ -231,6 +237,36 @@ ClipKit/.build/release/clipkit peaks <ID> --json            # 每个候选带原
 - 字幕每次导入一份新副本（export/resolve/ 下带时间戳）：媒体池里已有的 SRT 再加到时间线上，达芬奇会把它接在视频末尾。别给 AppendToTimeline 传 recordFrame 字典加字幕，会让达芬奇崩溃。
 - 时间线名不能有冒号（SetName 静默失败，下次导入同名 FCPXML 就被拒）。导入选项字典（timelineName / importSourceClips）会让导入失败，只传路径。
 - 项目是 24 fps 也能导入：时间线自带 60 fps。
+- **中日都要**：设置 › 达芬奇 › 字幕，或命令行 `--subs`：
+  - `zh`（默认）：一轨，翻译过的显示中文，没翻译的显示日语。
+  - `both`：一轨，每句两行（中文在上、日语在下），全自动；两行同一种字体字号。
+  - `tracks`：**两条视频轨**，V2 日语、V3 中文（只有译文的句子），每句一个 Text+ 片段，能单独挪、裁、改字，两轨各自调样式。默认字体：中文苹方 Semibold、日语冬青黑体 W6，位置在画面下方，之后自己改。
+    - 为什么不用字幕轨：达芬奇脚本**只能往第一条字幕轨放**（试过锁轨、禁用轨、AppendToTimeline 的 trackIndex、AddTrack 的 index 插到上面、ImportIntoTimeline、FCPXML caption、切时间线，全都不行）。FCPXML 里的 `<title>` 标题片段脚本导入时也会丢；`InsertFusionTitleIntoTimeline` 只插 V1，还会把后面推开（锁住 V1 就直接失败）；`.drt` 里 Text+ 是层层压缩的二进制，手写太脆。
+    - 能用的路：媒体池里放一个 Text+（Fusion 标题）当模板，`AppendToTimeline` 传 `{mediaPoolItem, startFrame 0, endFrame 时长, trackIndex, recordFrame, mediaType 1}` 按帧放到 V2/V3，再逐个 `FindToolByID("TextPlus").SetInput("StyledText", …)` 填字。`endFrame` 按开区间算（时长 = endFrame）。一场 676 句约 8 秒。
+    - **模板只要拖一次**：在达芬奇「特效库 › 工具箱 › 标题」里把 Text+ 拖进媒体池。ClipKit 第一次用到它时把它所在的文件夹（只有它一个时）导出成 `resolve/ClipKit Text+.drb`（仓库根目录，已 gitignore：里面有本机缓存路径），之后的新项目自动 `ImportFolderFromFile` 导入。媒体池里没有、缓存也没有时报错并说怎么拖。
+    - 坑：`Folder.Export` 导出的是**当前**文件夹，要先 `SetCurrentFolder`；`.drb` 里中文文件夹名按 cp437 编码。
+  - 导出目录里每版都有 `.srt`（zh）、`.both.srt`、`.zh.srt`（只有译文）、`.ja.srt`。
+  - 达芬奇默认字幕样式是白字无描边，游戏画面上看不清：在检查器里给字幕轨设一次轨道样式（描边 / 底框）。脚本接口改不了字幕样式。
+- 达芬奇偶尔会进入一种状态：往时间线上加字幕全都失败（11-26 在渲染测试和后台点了一下时间线之后出现，重启达芬奇就好）。脚本会比对放上去的条数，不够就提示重启。
+- 实测渲染（交付页 H.264）：紧缩版开头 1 分钟 → 1920×1080 60 fps、正好 60.0 秒、48 kHz 立体声；三个切点都落在 −48 dBFS 的静音里，切点处的采样跳变比周围正常波动还小，没有爆音。
+- 导入时间线的坑：`ImportTimelineFromFile` 的返回值不可靠，有时返回的是当前打开的旧时间线；同一次连接里只要有一次导入失败（项目名重名），后面的导入也都失败。所以现在总是导入项目名带时间戳的副本（`export/resolve/`），按导入前后多出来的时间线 ID 认新时间线，再改名。
+- **改了字幕之后只刷新**（不新建时间线）：app 里 ⇧⌘E「刷新达芬奇里的字幕」，或 `clipkit cut refresh <ID> [--only full|tight] [--timeline 全名] [--subs …] [--force] [--json]`。
+  - 默认找这场**上次送进当前项目**、现在还在的完整 / 紧缩两条（每次送都记在 `streams/<ID>/export/resolve/sent.json`）。字幕方式按上次送的；手动指定 `--timeline` 时看时间线上现有的猜（有 ClipKit 的 Text+ = tracks，字幕多数两行 = both，否则 zh）。
+  - **Text+ 两轨**：逐句比对。起止没变的只改字（你调过的样式留着）；没了的删掉；新句子照同一条轨上已有片段的样式加（`SaveSettings` → 去掉 GlobalIn/GlobalOut/StyledText → `LoadSettings`）。只动 ClipKit 放的片段：放的时候把 Fusion 合成改名「ClipKit 字幕」当记号（老时间线没记号时，轨道名是「日语 / 中文」的整条都算）。你自己加在别的轨上的东西不碰。
+  - **字幕轨**（zh / both）：脚本改不了字幕的字，只能整条换掉（删掉再放一份新的）。在达芬奇里对单条字幕的手改会丢。
+  - **割点改过就不刷**：先比对 V1 上每个片段的起止和现在的割点，有不同就跳过并说明（改过割点要 ⌘E 重新送）；`--force` 硬换，字幕会和画面错位。
+  - 11-27 实测：改 1 句 + 新加 1 句 → 只动这 2 句，新句沿用手调的黄色大字；删 1 句 → 删掉 1；停用一块 → 跳过（265 处对不上），恢复后再刷 677 句原样；字幕轨 656 条整条换新、从头对齐。一次 15 秒左右。
+- **agent 自己送、自己核对**（不用操作屏幕）：
+  ```sh
+  clipkit resolve status                          # 当前项目、页面、每条时间线：时长、V1/V2/V3 和字幕轨各多少片段、标记数；Text+ 模板在不在
+  clipkit cut export <ID> --resolve --subs tracks --json   # stdout 一个 JSON（文件路径 + resolve.timelines 每条的 clips / markers / subtitles 和 …Wanted）；过程行走 stderr
+  clipkit resolve still --timeline 紧缩 --at 8:10.3        # 切过去、存一张 1280 宽 JPEG 到 resolve/stills/，并列出播放头下每条轨的片段和文字
+  clipkit resolve still --timeline 紧缩 --at 8:10 --no-image --json   # 只要文字
+  ```
+  送完先看 JSON：`subtitles == subtitlesWanted`、`markers == markersWanted` 就是每个片段的起止帧和轨道都核对过了（脚本逐个比对）。再挑几处有中文的时刻 `resolve still` 看画面（字形、上下不挤）。时间线名可以只给一段，要唯一；对上多条会报错列出来。
+  - 卡住要用户动手的只有：达芬奇没开 / 外部脚本没设「本地」（报「连不上达芬奇」）、Text+ 模板媒体池里没有且本机没缓存（报「媒体池里没有 Text+ 模板」，请用户拖一次）。
+  - 每次送都是**新建**时间线（重名加 2、3…），旧的不动；要清理请用户自己删。
+  - `ExportCurrentFrameAsStill` 在剪辑页就能用，0.2 秒一张。
 - 校验脚本思路：每个片段帧对齐、无缝、不超出素材；SRT 每句在完整版和紧缩版里映射回原片是同一时刻（656 句全对上）。
 
 **和 agent 一起做**（app 开着也行）：

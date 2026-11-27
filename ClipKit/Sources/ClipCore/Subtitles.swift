@@ -236,11 +236,13 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
 
     // MARK: 导出
 
-    public enum Language: String, Sendable, CaseIterable { case zh, ja, both }
+    /// zh：中文，没翻译的句子用日语顶上；zhOnly：只有翻译过的句子（中日两轨时的中文轨）；ja：日语；both：一句两行（中 / 日）
+    public enum Language: String, Sendable, CaseIterable { case zh, zhOnly, ja, both }
 
     static func text(_ c: SubCue, _ lang: Language) -> String {
         switch lang {
         case .zh: return c.isTranslated ? c.zh : c.japanese
+        case .zhOnly: return c.isTranslated ? c.zh : ""
         case .ja: return c.japanese
         case .both: return c.isTranslated ? "\(c.zh)\n\(c.japanese)" : c.japanese
         }
@@ -266,7 +268,7 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
         var items: [(Cue, String)] = []
         for seg in cut.enabled {
             let doc = load(stream.dir, block: seg.id) ?? draft(stream: stream, block: seg)
-            items += doc.cues.map { (Cue(start: $0.start, end: $0.end, text: ""), text($0, lang)) }
+            items += doc.cues.map { (Cue(start: $0.start, end: $0.end, text: ""), text($0, lang)) }.filter { !$0.1.isEmpty }
         }
         return ResolveExport.map(items, through: clips)
     }

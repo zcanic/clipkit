@@ -57,10 +57,32 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             .tabItem { Label("来源", systemImage: "globe") }
+
+            Form {
+                Picker("字幕", selection: $model.resolveSubs) {
+                    ForEach(ResolveBridge.SubtitleMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.radioGroup)
+                Text(resolveSubsHelp).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                LabeledContent("达芬奇") {
+                    Text(ResolveBridge.installed ? "⌘E 时开着就直接送进当前项目（要 Studio，偏好设置 › 系统 › 常规 › 外部脚本 = 本地）" : "没找到达芬奇：⌘E 只导出文件")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("达芬奇", systemImage: "film") }
         }
         .frame(width: 600, height: 360)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .data]) { result in
             if case .success(let url) = result { model.importCookies(from: url) }
+        }
+    }
+
+    var resolveSubsHelp: String {
+        switch model.resolveSubs {
+        case .zh: return "一条字幕轨。翻译过的句子显示中文，还没翻译的显示日语。"
+        case .both: return "一条字幕轨，每句两行：中文在上、日语在下。全自动，但两行只能用同一种字体字号。"
+        case .tracks: return "两条视频轨：V2 日语、V3 中文（只有译文的句子），每句一个 Text+ 片段，能单独挪、裁、改字。第一次用要在达芬奇「特效库 › 标题」里把 Text+ 拖进媒体池当模板，之后 ClipKit 自动带上。"
         }
     }
 

@@ -583,3 +583,28 @@ import Testing
         #expect(before.stats.chat == after.stats.chat && before.stats.comments == after.stats.comments)
     }
 }
+
+@Test func classifiesNetworkTimeout() {
+    let log = """
+    [download] Destination: /x/seg_00900.m4a
+    [tcp @ 0x1] Connection to tcp://rr1---sn-x.googlevideo.com:443 failed: Operation timed out
+    Error opening input file https://rr1---sn-x.googlevideo.com/videoplayback?expire=1&sig=abc.
+    Error opening input files: Operation timed out
+    ERROR: ffmpeg exited with code 196
+    """
+    guard case .network(let why)? = Sidecar.classify(log, browser: nil) else { Issue.record("没认成网络问题"); return }
+    #expect(!why.contains("sig="))
+    #expect(Sidecar.systemProxyEnv(["HTTPS_PROXY": "http://x:1"]).isEmpty)
+}
+
+@Test func classifiesOutdatedYtdlp() {
+    // 11-27：YouTube 换了播放器，旧 yt-dlp 的 n 验证失败，只剩缩略图，最后的 ERROR 看不出原因
+    let log = """
+    WARNING: [youtube] 8EqvMGx7kWI: n challenge solving failed: Some formats may be missing.
+    WARNING: Only images are available for download. use --list-formats to see them
+    ERROR: [youtube] 8EqvMGx7kWI: Requested format is not available. Use --list-formats for a list of available formats
+    """
+    guard case .outdated = Sidecar.classify(log, browser: "chrome") else { Issue.record("应该认成 yt-dlp 过时"); return }
+    #expect(Sidecar.classify("ERROR: Sign in to confirm you’re not a bot", browser: nil).map { "\($0)" } == "\(Sidecar.Failure.botCheck)")
+    #expect(Sidecar.classify("ERROR: Requested format is not available", browser: nil) == nil)
+}

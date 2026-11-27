@@ -83,8 +83,15 @@ extension Sidecar {
     var scripts: URL { library.root }
 
     /// 运行一个任务。进度通过回调报告；失败抛错，取消抛 `JobCancelled`。
+    /// yt-dlp 解不开 YouTube 的新验证时（只拿到缩略图），自动升级一次再跑。
     public func run(_ job: JobKind, handle: JobHandle = JobHandle(),
                     onProgress: @escaping @Sendable (JobProgress) -> Void) throws {
+        try withFreshYtdlp(onLine: { onProgress(JobProgress(stage: "升级 yt-dlp", fraction: nil, detail: Self.shorten($0))) }) {
+            try runOnce(job, handle: handle, onProgress: onProgress)
+        }
+    }
+
+    func runOnce(_ job: JobKind, handle: JobHandle, onProgress: @escaping @Sendable (JobProgress) -> Void) throws {
         switch job {
         case .scout(let url):
             onProgress(JobProgress(stage: "下载元数据、字幕、弹幕", fraction: nil, detail: ""))
@@ -146,12 +153,17 @@ extension Sidecar {
             let seg = audio.appendingPathComponent(String(format: "seg_%05d.m4a", start))
             if !FileManager.default.fileExists(atPath: seg.path) {
                 onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: ""))
-                try runChecked(ytdlp, ytdlpBase() + [
-                    "-f", "ba[ext=m4a]/ba",
-                    "--download-sections", "*\(start)-\(Int(to.rounded(.up)))",
-                    "-o", seg.path, "https://www.youtube.com/watch?v=\(id)",
-                ], handle: handle) { line in
-                    onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: Self.shorten(line)))
+                try retryingNetwork(handle: handle, onRetry: { k, why in
+                    onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: "网络断了，第 \(k) 次重试：\(why)"))
+                }) {
+                    try? FileManager.default.removeItem(at: seg)
+                    try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
+                        "-f", "ba[ext=m4a]/ba",
+                        "--download-sections", "*\(start)-\(Int(to.rounded(.up)))",
+                        "-o", seg.path, "https://www.youtube.com/watch?v=\(id)",
+                    ], handle: handle) { line in
+                        onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: Self.shorten(line)))
+                    }
                 }
             }
             var args = [scripts.appendingPathComponent("transcribe.py").path, seg.path,
@@ -193,14 +205,18 @@ extension Sidecar {
             let dest = video.appendingPathComponent(name)
             let stage = "第 \(k + 1)/\(plan.ranges.count) 段 · \(r.ids.joined(separator: " "))"
             onProgress(JobProgress(stage: stage, fraction: Double(k) / Double(plan.ranges.count), detail: "\(TimeFormat.hms(r.start))–\(TimeFormat.hms(r.end))"))
+            try retryingNetwork(handle: handle, onRetry: { n, why in
+                onProgress(JobProgress(stage: stage, fraction: Double(k) / Double(plan.ranges.count), detail: "网络断了，第 \(n) 次重试：\(why)"))
+            }) {
             try? FileManager.default.removeItem(at: dest)
-            try runChecked(ytdlp, ytdlpBase() + [
+            try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
                 // 达芬奇对 H.264 最稳；没有再退到其他编码
                 "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b",
                 "--download-sections", "*\(r.start)-\(r.end)", "--force-keyframes-at-cuts",
                 "--merge-output-format", "mp4", "-o", dest.path, "https://www.youtube.com/watch?v=\(id)",
             ], handle: handle) { line in
                 onProgress(JobProgress(stage: stage, fraction: Double(k) / Double(plan.ranges.count), detail: Self.shorten(line)))
+            }
             }
             let info = try Probe.run(dest)
             let expected = r.end - r.start
@@ -214,6 +230,10 @@ extension Sidecar {
         }
         onProgress(JobProgress(stage: "完成", fraction: 1, detail: plan.ranges.isEmpty ? "素材都已齐全" : "\(plan.ranges.count) 个文件"))
     }
+
+    /// 分段下载走 ffmpeg：中途断线自动重连，30 秒没数据就当断了（默认会一直挂着）
+    static let sectionArgs = ["--downloader-args",
+                              "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 10 -rw_timeout 30000000"]
 
     static func shorten(_ line: String) -> String {
         String(line.replacingOccurrences(of: #"^\[[^\]]+\]\s*"#, with: "", options: .regularExpression).prefix(90))

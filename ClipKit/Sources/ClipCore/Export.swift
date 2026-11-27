@@ -196,6 +196,11 @@ public enum ResolveExport {
                 .write(to: out.appendingPathComponent("\(base).srt"), atomically: true, encoding: .utf8)
             try SubtitleDoc.timelineSRT(clips: clips, cut: cut, stream: stream, lang: .both)
                 .write(to: out.appendingPathComponent("\(base).both.srt"), atomically: true, encoding: .utf8)
+            // 中日两轨用：只有译文的中文、纯日语
+            try SubtitleDoc.timelineSRT(clips: clips, cut: cut, stream: stream, lang: .zhOnly)
+                .write(to: out.appendingPathComponent("\(base).zh.srt"), atomically: true, encoding: .utf8)
+            try SubtitleDoc.timelineSRT(clips: clips, cut: cut, stream: stream, lang: .ja)
+                .write(to: out.appendingPathComponent("\(base).ja.srt"), atomically: true, encoding: .utf8)
             urls.append(u)
             durations.append(clips.last.map { $0.offset + $0.duration } ?? 0)
         }

@@ -150,6 +150,43 @@ extension AppModel {
         jobs.enqueue(.fetchCut(id: id))
     }
 
+    /// 改了字幕之后：只换掉上次送进达芬奇当前项目的那两条时间线上的字幕（不新建时间线）
+    func refreshResolveSubs() {
+        guard let c = cut, let s = loaded else { return }
+        let resolveOpen = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.blackmagic-design.DaVinciResolve").isEmpty
+        guard resolveOpen, ResolveBridge.installed else { jobError = "达芬奇没开"; return }
+        jobError = nil
+        jobLine = "正在刷新达芬奇里的字幕…"
+        let data = s.data
+        let fps = MediaManifest.load(from: data.dir).files.first?.fps ?? 60
+        let folder = "ClipKit \(data.id)"
+        let template = ResolveBridge.templateCache(library)
+        Task {
+            let result = await Task.detached {
+                Result { () throws -> ResolveBridge.RefreshReport in
+                    let targets = try ResolveBridge.refreshTargets(cut: c, stream: data, timeline: nil, version: nil, mode: nil)
+                    return try ResolveBridge.refresh(targets, fps: fps, folder: folder, template: template, force: false)
+                }
+            }.value
+            switch result {
+            case .success(let rep):
+                let done = rep.timelines.filter { !$0.skipped }
+                let skipped = rep.timelines.filter(\.skipped)
+                let changed = done.reduce(0) { $0 + $1.updated + $1.added + $1.removed }
+                self.jobLine = done.isEmpty ? nil : "已刷新达芬奇「\(rep.project)」里的字幕：" + done.map { "\($0.name) 改动 \($0.updated + $0.added + $0.removed) 句" }.joined(separator: "、")
+                    + (changed == 0 ? "（没有变化）" : "")
+                if !skipped.isEmpty {
+                    self.jobError = skipped.map(\.name).joined(separator: "、") + " 的视频和现在的割点对不上，没刷新：割点改过就按 ⌘E 重新送"
+                } else if done.contains(where: { $0.subtitles < $0.subtitlesWanted }) {
+                    self.jobError = "有字幕没放对，看一下达芬奇里的时间线"
+                }
+            case .failure(let e):
+                self.jobLine = nil
+                self.jobError = "\(e)"
+            }
+        }
+    }
+
     /// 导出 FCPXML + SRT；素材不全时自动排下载任务
     func exportToResolve() {
         guard let c = cut, let s = loaded else { return }
@@ -165,14 +202,21 @@ extension AppModel {
                 return
             }
             jobLine = "正在送进达芬奇…"
-            let items = ResolveBridge.items(r, title: c.title)
+            let subs = resolveSubs
+            let items = ResolveBridge.items(r, title: c.title, subs: subs)
             let fps = MediaManifest.load(from: s.data.dir).files.first?.fps ?? 60
             let folder = "ClipKit \(s.data.id)"
+            let template = ResolveBridge.templateCache(library)
             Task {
-                let result = await Task.detached { Result { try ResolveBridge.send(items, fps: fps, folder: folder) } }.value
+                let result = await Task.detached { Result { try ResolveBridge.send(items, fps: fps, folder: folder, template: template) } }.value
                 switch result {
                 case .success(let rep):
+                    ResolveBridge.recordSent(rep, items: items, subs: subs, exportDir: r.fcpxml.deletingLastPathComponent())
                     let lost = rep.timelines.contains { $0.markers < $0.markersWanted }
+                    if rep.timelines.contains(where: { $0.subtitles < $0.subtitlesWanted }) {
+                        self.jobError = subs == .tracks ? "时间线已送进达芬奇，但有字幕片段没放对，看一下 V2 / V3"
+                            : "时间线已送进达芬奇，但字幕没放上去：达芬奇偶尔会拒绝往时间线上加字幕，重启达芬奇后再按一次 ⌘E"
+                    }
                     self.jobLine = "已送进达芬奇「\(rep.project)」：\(lengths)" + (lost ? "（有标记没加上）" : "")
                 case .failure(let e):
                     self.jobError = "\(e)"

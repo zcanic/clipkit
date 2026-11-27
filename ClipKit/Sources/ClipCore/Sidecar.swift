@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CFNetwork)
+import CFNetwork
+#endif
 
 /// Python 边车：项目里的 .venv（yt-dlp、mlx-qwen3-asr）和现有脚本。
 /// Swift 只负责编排；以后换成纯 Swift 实现时，调用方不用改。
@@ -46,6 +49,9 @@ public struct Sidecar: Sendable {
         p.standardOutput = pipe
         p.standardError = pipe
         env["PYTHONUNBUFFERED"] = "1"
+        // Python 在 macOS 上自己会读系统代理，ffmpeg 不会：yt-dlp 分段下载交给 ffmpeg 时直连 googlevideo，
+        // 在要走代理的网络里就「Operation timed out」。从 Finder 启动的 app 没有代理环境变量，这里补上
+        for (k, v) in Self.systemProxyEnv(env) { env[k] = v }
         p.environment = env
         try p.run()
         handle?.attach(p)
@@ -67,6 +73,26 @@ public struct Sidecar: Sendable {
         return p.terminationStatus
     }
 
+    /// 系统设置里的 HTTP(S) 代理 → http_proxy 等环境变量。已经有代理变量就不动。
+    static func systemProxyEnv(_ env: [String: String]) -> [String: String] {
+        let keys = ["http_proxy", "https_proxy", "all_proxy"]
+        if env.keys.contains(where: { keys.contains($0.lowercased()) }) { return [:] }
+        #if canImport(CFNetwork)
+        guard let d = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return [:] }
+        func proxy(_ kind: String) -> String? {
+            guard (d["\(kind)Enable"] as? Int) == 1, let host = d["\(kind)Proxy"] as? String, !host.isEmpty else { return nil }
+            return "http://\(host)" + ((d["\(kind)Port"] as? Int).map { ":\($0)" } ?? "")
+        }
+        guard let url = proxy("HTTPS") ?? proxy("HTTP") else { return [:] }
+        var out = ["http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url]
+        let skip = ["localhost", "127.0.0.1", "::1", ".local"] + ((d["ExceptionsList"] as? [String]) ?? []).filter { !$0.contains("/") && !$0.contains("*") }
+        out["no_proxy"] = skip.joined(separator: ","); out["NO_PROXY"] = out["no_proxy"]
+        return out
+        #else
+        return [:]
+        #endif
+    }
+
     public enum Failure: Error, CustomStringConvertible {
         case notInstalled(String)
         case botCheck
@@ -74,6 +100,10 @@ public struct Sidecar: Sendable {
         case browserBlocked(String)
         /// 文件读到了，但钥匙串里的解密密钥没拿到
         case keychainDenied(String)
+        /// YouTube 改了播放页的 JS 验证，这个版本的 yt-dlp 解不开：拿不到视频 / 音频，只剩缩略图
+        case outdated(String)
+        /// 连不上 YouTube 的服务器（超时、被重置）：多半是代理 / 网络的问题，重试常常就好
+        case network(String)
         case failed(String)
 
         public var description: String {
@@ -82,6 +112,8 @@ public struct Sidecar: Sendable {
             case .botCheck: return "YouTube 要求登录验证（登录过期了）：在 app 的「设置 › 来源」里换一份新的 cookies.txt（无痕窗口登录 YouTube 后导出，再关掉无痕窗口），命令行用 clipkit cookies <文件> 导入"
             case .browserBlocked(let b): return "macOS 不让 ClipKit 读 \(b) 的数据（直接拒绝，不会弹窗）。多半是 app 重新构建过、之前给的权限对不上了。办法：在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」里加上 ClipKit（已有就删掉重加），退出重开 ClipKit；或临时改用 cookies.txt（约半小时失效）"
             case .keychainDenied(let b): return "读到了 \(b) 的 cookie，但解不开：钥匙串弹窗里要点「允许」（「\(b == "chrome" ? "Chrome" : b) Safe Storage」）；之前点过「拒绝」的话，在「钥匙串访问」里删掉对 ClipKit 的拒绝再试"
+            case .network(let line): return "连不上 YouTube 的视频服务器，已经自动重试过（\(line)）。看看代理 / 网络是不是正常，再点一次"
+            case .outdated(let v): return "YouTube 改了播放页的验证，yt-dlp\(v.isEmpty ? "" : " " + v) 解不开（只拿到缩略图，没有视频）。ClipKit 已经试过自动升级 yt-dlp；还不行的话通常要等 yt-dlp 出新版（一般一两天），之后再点一次就好"
             case .failed(let s): return Self.summarize(s)
             }
         }
@@ -117,8 +149,70 @@ public struct Sidecar: Sendable {
                 return .keychainDenied(browser)
             }
         }
+        // n 验证失败时 yt-dlp 只给 WARNING，最后的 ERROR 是「Requested format is not available」，看不出原因
+        if log.contains("challenge solving failed") || log.contains("Only images are available") {
+            return .outdated("")
+        }
         if log.contains("not a bot") || log.contains("Sign in") { return .botCheck }
+        let net = ["Operation timed out", "timed out", "Connection reset", "Connection refused", "Network is unreachable",
+                   "Remote end closed connection", "Temporary failure in name resolution", "nodename nor servname"]
+        if let line = log.split(separator: "\n").last(where: { l in net.contains { l.contains($0) } }) {
+            return .network(String(line.replacingOccurrences(of: #"https?://\S+"#, with: "…", options: .regularExpression).prefix(120)))
+        }
         return nil
+    }
+
+    /// 装着的 yt-dlp 版本（读 site-packages 里的 dist-info，不用起进程）
+    public var ytdlpVersion: String? {
+        let dir = library.root.appendingPathComponent(".venv/lib")
+        let sub = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.first { $0.hasPrefix("python") }
+        guard let sub, let items = try? FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("\(sub)/site-packages").path) else { return nil }
+        return items.first { $0.hasPrefix("yt_dlp-") && $0.hasSuffix(".dist-info") }
+            .map { String($0.dropFirst(7).dropLast(10)) }
+    }
+
+    /// 升级 yt-dlp（和它的 JS 验证组件）。YouTube 隔几周就改一次验证，旧版就只能拿到缩略图。
+    /// 6 小时内最多自动升一次；返回升级后版本有没有变。
+    @discardableResult
+    public func updateYtdlp(force: Bool = false, onLine: (@Sendable (String) -> Void)? = nil) -> Bool {
+        let fm = FileManager.default
+        let stampFile = library.root.appendingPathComponent(".venv/.clipkit-ytdlp-update")
+        if !force, let d = (try? fm.attributesOfItem(atPath: stampFile.path))?[.modificationDate] as? Date,
+           Date().timeIntervalSince(d) < 6 * 3600 { return false }
+        let home = fm.homeDirectoryForCurrentUser.path
+        guard let uv = ["\(home)/.local/bin/uv", "/opt/homebrew/bin/uv", "/usr/local/bin/uv"].first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            onLine?("没找到 uv，没法自动升级 yt-dlp"); return false
+        }
+        fm.createFile(atPath: stampFile.path, contents: nil)
+        let before = ytdlpVersion
+        onLine?("升级 yt-dlp（现在 \(before ?? "?")）…")
+        _ = try? Self.run(URL(fileURLWithPath: uv), ["pip", "install", "--python", python.path, "-U", "yt-dlp[default]", "yt-dlp-ejs"]) { onLine?($0) }
+        let after = ytdlpVersion
+        onLine?("yt-dlp \(after ?? "?")")
+        return after != before
+    }
+
+    /// 碰上「yt-dlp 过时」就升级一次再试
+    /// 网络抖动（超时、连接被重置）时等一会儿重试，最多 `times` 次
+    public func retryingNetwork<T>(times: Int = 3, handle: JobHandle? = nil,
+                                   onRetry: ((Int, String) -> Void)? = nil, _ body: () throws -> T) throws -> T {
+        var attempt = 1
+        while true {
+            do { return try body() }
+            catch Failure.network(let why) where attempt < times && handle?.isCancelled != true {
+                onRetry?(attempt, why)
+                Thread.sleep(forTimeInterval: Double(attempt) * 5)
+                attempt += 1
+            }
+        }
+    }
+
+    public func withFreshYtdlp<T>(onLine: (@Sendable (String) -> Void)? = nil, _ body: () throws -> T) throws -> T {
+        do { return try body() }
+        catch Failure.outdated {
+            guard updateYtdlp(onLine: onLine) else { throw Failure.outdated(ytdlpVersion ?? "") }
+            return try body()
+        }
     }
 
     /// 当前进程能不能读这个浏览器的数据文件夹（nil = 不认识的浏览器 / 没装）。
@@ -215,9 +309,13 @@ extension Sidecar {
     /// 串流预览用的直链（360p 带音频的 mp4，format 18；没有就退到 ≤480p 的 mp4）。
     /// 播放器只按需拉取看到的部分，不下载整段。直链几小时后失效，调用方自己缓存。
     public func previewURL(id: String) throws -> URL {
+        try withFreshYtdlp { try previewURLOnce(id: id) }
+    }
+
+    func previewURLOnce(id: String) throws -> URL {
         let tail = LineTail()
         let out = LineTail()
-        let status = try Self.run(ytdlp, ytdlpBase() + ["-g", "-f", "18/best[height<=480][ext=mp4]/best[height<=480]",
+        let status = try Self.run(ytdlp, ytdlpBase() + ["-g", "-f", "18/best[height<=480][ext=mp4]/best[height<=480]/best[height<=720]/best",
                                                         "https://www.youtube.com/watch?v=\(id)"]) { line in
             tail.push(line)
             if line.hasPrefix("http") { out.push(line) }
@@ -238,7 +336,7 @@ final class LineTail: @unchecked Sendable {
     private var buf: [String] = []
     private let lock = NSLock()
     private let keep: Int
-    init(keep: Int = 8) { self.keep = keep }
+    init(keep: Int = 40) { self.keep = keep }
     func push(_ s: String) { lock.lock(); buf.append(s); if buf.count > keep { buf.removeFirst() }; lock.unlock() }
     var lines: [String] { lock.lock(); defer { lock.unlock() }; return buf }
     var joined: String { lines.joined(separator: "\n") }

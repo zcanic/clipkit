@@ -62,6 +62,9 @@ struct ClipKitApp: App {
                 Button("导出到达芬奇…") { model.exportToResolve() }
                     .keyboardShortcut("e")
                     .disabled(model.cut?.enabled.isEmpty ?? true)
+                Button("刷新达芬奇里的字幕") { model.refreshResolveSubs() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(model.cut?.enabled.isEmpty ?? true)
             }
             CommandMenu("转写") {
                 Button("转写选区") { model.transcribeSelection() }

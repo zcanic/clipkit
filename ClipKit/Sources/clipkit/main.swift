@@ -7,7 +7,7 @@ struct ClipKitCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "clipkit",
         abstract: "直播切片工作台：侦察、摘要、窗口。所有命令加 --json 输出给 agent 的格式。",
-        subcommands: [Add.self, ImportCookies.self, ASR.self, Embed.self, Search.self, CutCommand.self, Subs.self, List.self, Digest.self, Window.self, Peaks.self, TriageCommand.self, ScanCommand.self, CommentsCommand.self, LoudnessCommand.self]
+        subcommands: [Add.self, ImportCookies.self, ASR.self, Embed.self, Search.self, CutCommand.self, Subs.self, List.self, Digest.self, Window.self, Peaks.self, TriageCommand.self, ScanCommand.self, CommentsCommand.self, LoudnessCommand.self, ResolveCommand.self, YtdlpCommand.self]
     )
 }
 
@@ -270,7 +270,7 @@ struct Search: ParsableCommand {
 struct CutCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "cut", abstract: "割点表：导入、查看、增删、下载素材、导出达芬奇时间线",
-        subcommands: [Show.self, Import.self, AddSeg.self, SetSeg.self, Toggle.self, Fetch.self, Export.self], defaultSubcommand: Show.self)
+        subcommands: [Show.self, Import.self, AddSeg.self, SetSeg.self, Toggle.self, Fetch.self, Export.self, Refresh.self], defaultSubcommand: Show.self)
 
     static func load(_ common: Common, _ id: String) throws -> (StreamData, Cut) {
         let s = try common.library.load(id)
@@ -402,19 +402,154 @@ struct CutCommand: ParsableCommand {
         var resolve = false
         @Option(name: .long, help: "只送一版：full / tight（默认两版都送）")
         var only: String?
+        @Option(name: .long, help: "字幕：zh（中文，没翻译的显示日语）/ both（一轨，每句中日两行）/ tracks（两条视频轨：V2 日语、V3 中文，每句一个 Text+；第一次要把 Text+ 拖进媒体池当模板）")
+        var subs: ResolveBridge.SubtitleMode = .zh
         func run() throws {
             let (s, cut) = try CutCommand.load(common, id)
             let r = try ResolveExport.write(cut: cut, stream: s)
-            print("\(r.clips) 块 · 完整 \(TimeFormat.hms(r.duration)) · 紧缩 \(TimeFormat.hms(r.tightDuration))")
-            print(r.fcpxml.path)
-            print(r.tightFCPXML.path)
-            guard resolve else { return }
-            let items = ResolveBridge.items(r, title: cut.title, full: only != "tight", tight: only != "full")
+            struct Out: Encodable {
+                let clips: Int; let duration: Double; let tightDuration: Double
+                let fcpxml: String; let tightFCPXML: String; let exportDir: String
+                var resolve: ResolveBridge.Report?
+            }
+            var out = Out(clips: r.clips, duration: r.duration, tightDuration: r.tightDuration, fcpxml: r.fcpxml.path,
+                          tightFCPXML: r.tightFCPXML.path, exportDir: r.fcpxml.deletingLastPathComponent().path)
+            if !common.json {
+                print("\(r.clips) 块 · 完整 \(TimeFormat.hms(r.duration)) · 紧缩 \(TimeFormat.hms(r.tightDuration))")
+                print(r.fcpxml.path)
+                print(r.tightFCPXML.path)
+            }
+            guard resolve else { if common.json { try emit(out) }; return }
+            let items = ResolveBridge.items(r, title: cut.title, full: only != "tight", tight: only != "full", subs: subs)
             let fps = MediaManifest.load(from: s.dir).files.first?.fps ?? 60
-            let rep = try ResolveBridge.send(items, fps: fps, folder: "ClipKit \(s.id)") { print("  " + $0) }
+            let json = common.json
+            let rep = try ResolveBridge.send(items, fps: fps, folder: "ClipKit \(s.id)",
+                                         template: ResolveBridge.templateCache(common.library)) { line in
+                // --json 时过程行走 stderr，stdout 只有一个 JSON
+                if json { FileHandle.standardError.write(Data((line + "\n").utf8)) } else { print("  " + line) }
+            }
+            ResolveBridge.recordSent(rep, items: items, subs: subs, exportDir: r.fcpxml.deletingLastPathComponent())
+            if json { out.resolve = rep; try emit(out); return }
             print("已送进达芬奇项目「\(rep.project)」")
             for t in rep.timelines {
-                print("  \(t.name)：\(t.clips) 个片段 · \(String(format: "%.2f", t.minutes)) 分 · 标记 \(t.markers)/\(t.markersWanted) · 字幕 \(t.subtitles) 条")
+                print("  \(t.name)：\(t.clips) 个片段 · \(String(format: "%.2f", t.minutes)) 分 · 标记 \(t.markers)/\(t.markersWanted) · 字幕 \(t.subtitles)/\(t.subtitlesWanted) 条")
+            }
+        }
+    }
+
+    struct Refresh: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "改了字幕之后，只换掉已经送进达芬奇的时间线上的字幕（不新建时间线，视频和你在达芬奇里的改动不动）。默认找这场上次送进当前项目的完整 / 紧缩两条")
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Option(name: .long, help: "只刷这一条（时间线全名）")
+        var timeline: String?
+        @Option(name: .long, help: "只刷一版：full / tight")
+        var only: String?
+        @Option(name: .long, help: "字幕方式：zh / both / tracks；默认按上次送的，或看时间线上现有的")
+        var subs: ResolveBridge.SubtitleMode?
+        @Flag(name: .long, help: "V1 和现在的割点对不上也照样换（割点改过的话字幕会错位）")
+        var force = false
+        func run() throws {
+            let (s, cut) = try CutCommand.load(common, id)
+            let targets = try ResolveBridge.refreshTargets(cut: cut, stream: s, timeline: timeline, version: only, mode: subs)
+            let fps = MediaManifest.load(from: s.dir).files.first?.fps ?? 60
+            let json = common.json
+            let rep = try ResolveBridge.refresh(targets, fps: fps, folder: "ClipKit \(s.id)",
+                                                template: ResolveBridge.templateCache(common.library), force: force) { line in
+                if json { FileHandle.standardError.write(Data((line + "\n").utf8)) } else { print("  " + line) }
+            }
+            if json { return try emit(rep) }
+            print("达芬奇项目「\(rep.project)」")
+            for t in rep.timelines {
+                if t.skipped { print("  \(t.name)：跳过（V1 和割点有 \(t.v1Diff) 处对不上）"); continue }
+                print("  \(t.name)（\(t.mode)）：原样 \(t.kept) · 改字 \(t.updated) · 新加 \(t.added) · 删掉 \(t.removed) · 现在 \(t.subtitles)/\(t.subtitlesWanted) 句")
+            }
+        }
+    }
+}
+
+// MARK: - yt-dlp
+
+struct YtdlpCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "ytdlp",
+        abstract: "yt-dlp 的版本和升级。YouTube 改了验证时（报「Requested format is not available」、只拿到缩略图）预览和下载会自动升级一次；这里可以手动升、或拿一场试取预览直链")
+    @OptionGroup var common: Common
+    @Flag(name: .long, help: "现在就升级（不管上次什么时候升过）") var update = false
+    @Option(name: .long, help: "拿这场试取 360p 预览直链（失败且是 yt-dlp 过时会自动升级再试）") var check: String?
+    func run() throws {
+        let sc = Sidecar(library: common.library, browser: ProcessInfo.processInfo.environment["CLIPKIT_COOKIES_FROM_BROWSER"] ?? "chrome")
+        print("yt-dlp \(sc.ytdlpVersion ?? "没装")")
+        if update { sc.updateYtdlp(force: true) { print("  " + $0) } }
+        if let id = check {
+            let u = try sc.previewURL(id: id)
+            print("预览直链 OK：\(u.host ?? "")")
+            print("yt-dlp \(sc.ytdlpVersion ?? "?")")
+        }
+    }
+}
+
+// MARK: - resolve（给 agent 看达芬奇里的结果）
+
+struct ResolveCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "resolve",
+        abstract: "看达芬奇里的结果：status 列出当前项目的时间线和各轨片段数；still 把某一刻存成图片并列出播放头下每条轨的文字。送进去用 cut export --resolve",
+        subcommands: [Status.self, StillShot.self], defaultSubcommand: Status.self)
+
+    struct Status: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "当前项目、页面、每条时间线（时长、各视频轨 / 字幕轨片段数、标记数）、Text+ 模板在不在")
+        @OptionGroup var common: Common
+        func run() throws {
+            let st = try ResolveBridge.status(template: ResolveBridge.templateCache(common.library))
+            if common.json { return try emit(st) }
+            print("项目「\(st.project)」 · 页面 \(st.page)")
+            print("Text+ 模板：媒体池里\(st.templateInPool ? "有" : "没有") · 本机缓存\(st.templateCached == true ? "有" : "没有")")
+            for t in st.timelines {
+                let v = zip(t.video, t.videoNames).enumerated().map { "V\($0.offset + 1)\($0.element.1.isEmpty ? "" : " \($0.element.1)") \($0.element.0)" }
+                let sub = t.subtitles.enumerated().map { "ST\($0.offset + 1) \($0.element)" }
+                print("\(t.current ? "▶" : " ") \(t.name)  \(String(format: "%.2f", t.minutes)) 分 · \((v + sub).joined(separator: " · ")) · 标记 \(t.markers)")
+            }
+        }
+    }
+
+    struct StillShot: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "still",
+            abstract: "切到某条时间线、播放头放到某一刻，存一张图（默认缩到 1280 宽的 JPEG，放在 resolve/stills/），并列出播放头下面每条轨上的片段和文字")
+        @OptionGroup var common: Common
+        @Option(name: .long, help: "时间线名字，或名字里的一段（要唯一）；不给就用当前时间线")
+        var timeline: String?
+        @Option(name: .long, help: "从时间线开头算的时刻：秒数或 8:10.5 / 1:02:03；不给就用当前播放头")
+        var at: String?
+        @Option(name: .long, help: "存到哪；.png 存原尺寸，其他存 1280 宽 JPEG")
+        var out: String?
+        @Flag(name: .long, help: "只列文字，不存图")
+        var noImage = false
+        func run() throws {
+            let lib = common.library
+            let t = try at.map(seconds)
+            let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime]).replacingOccurrences(of: ":", with: "")
+            let final = noImage ? nil : (out.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+                ?? lib.root.appendingPathComponent("resolve/stills/still-\(stamp).jpg"))
+            let png = final.map { $0.pathExtension.lowercased() == "png" ? $0 : FileManager.default.temporaryDirectory.appendingPathComponent("clipkit-still-\(UUID().uuidString).png") }
+            var st = try ResolveBridge.still(timeline: timeline, at: t, out: png)
+            if let final, let png, st.path != nil, png != final {
+                try FileManager.default.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
+                p.arguments = ["-Z", "1280", "-s", "format", "jpeg", png.path, "--out", final.path]
+                p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                try p.run(); p.waitUntilExit()
+                try? FileManager.default.removeItem(at: png)
+                st = ResolveBridge.Still(timeline: st.timeline, timecode: st.timecode, at: st.at,
+                                         path: p.terminationStatus == 0 ? final.path : nil, layers: st.layers)
+            }
+            if common.json { return try emit(st) }
+            print("\(st.timeline)  \(st.timecode)（\(TimeFormat.hms(st.at))）")
+            if let path = st.path { print(path) } else if !noImage { print("（没存下图：达芬奇拒绝导出当前帧）") }
+            for l in st.layers {
+                let name = l.trackName.isEmpty ? "" : " \(l.trackName)"
+                print("  \(l.track)\(name)  \(TimeFormat.hms(l.start))–\(TimeFormat.hms(l.end))  \(l.text.map { $0.replacingOccurrences(of: "\n", with: " / ") } ?? l.clip)")
             }
         }
     }
@@ -724,3 +859,5 @@ struct ScanCommand: ParsableCommand {
         try t.run()
     }
 }
+
+extension ResolveBridge.SubtitleMode: ExpressibleByArgument {}

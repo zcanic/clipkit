@@ -96,6 +96,14 @@ public struct Pool: Sendable {
                 try? FileManager.default.removeItem(at: dir.appendingPathComponent(id))
                 continue
             }
+            // 登录过期时 yt-dlp 不报错：聊天和评论照样抓得到，但播放页拿不到（没有时长、没有字幕）。
+            // 这样的数据粗筛不了，后面的也会一样：删掉这场，按登录问题报错
+            let info = (try? Data(contentsOf: src.appendingPathComponent("src.info.json")))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            if let info, info["duration"] == nil, info["live_status"] == nil {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(id))
+                throw Sidecar.classify(tail.joined, browser: sidecar.browser) ?? Sidecar.Failure.botCheck
+            }
             let saved = try Self.slim(src)
             onLine?("  精简后 \(ByteCountFormatter.string(fromByteCount: saved.after, countStyle: .file))（原 \(ByteCountFormatter.string(fromByteCount: saved.before, countStyle: .file))）")
             done.append(id)

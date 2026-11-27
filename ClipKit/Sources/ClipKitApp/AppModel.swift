@@ -105,6 +105,10 @@ final class AppModel {
     var jobError: String?
     let jobs: JobQueue
     /// YouTube 登录来源："chrome" 等浏览器名 = 每次现读浏览器；"" = 用 cookies.txt
+    /// ⌘E 送进达芬奇时字幕怎么放
+    var resolveSubs: ResolveBridge.SubtitleMode = ResolveBridge.SubtitleMode(rawValue: UserDefaults.standard.string(forKey: "resolveSubs") ?? "") ?? .zh {
+        didSet { UserDefaults.standard.set(resolveSubs.rawValue, forKey: "resolveSubs") }
+    }
     var cookieBrowser: String = UserDefaults.standard.string(forKey: "cookieBrowser") ?? "chrome" {
         didSet { UserDefaults.standard.set(cookieBrowser, forKey: "cookieBrowser"); jobs.sidecar = sidecar }
     }

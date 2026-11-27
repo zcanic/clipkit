@@ -138,7 +138,12 @@ CLIPKIT_SNAPSHOT=/tmp/snap CLIPKIT_SNAPSHOT_STREAM=8Me2smZujGY ClipKit/build/Cli
 - 新 `ClipCore/ResolveBridge.swift`：系统 python3 跑内嵌脚本，经 fusionscript 连达芬奇（用户是 Studio 19.1.3，外部脚本已开）。`cut export --resolve`；app ⌘E 在达芬奇开着时自动送。
 - 导出多写 `<base>.markers.json`（成片时间的标记），脚本据此 AddMarker。坑见 README「送进达芬奇」。
 - 达芬奇里留了测试项目「ClipKit 导入测试 1126 默认」「ClipKit 导入测试 1126 24p」，没删（等用户决定）。
-- 没验证：app 里按 ⌘E 的那条路径没在真窗口点过（和命令行共用 ResolveBridge）；紧缩版 166 个硬切点没加音频交叉淡化，可能有爆音；没测达芬奇免费版（没有外部脚本，会退回访达）。
+- 中日字幕三种模式（`SubtitleMode` zh / both / tracks，设置页「达芬奇」、CLI `--subs`）。tracks = V2 日语、V3 中文的 Text+ 片段（媒体池 Text+ 当模板 + AppendToTimeline），模板第一次要用户拖进媒体池，之后缓存在 `resolve/ClipKit Text+.drb` 自动导入。11-27 在新建项目里实测：完整 / 紧缩两版 676/676 句起止帧和轨道全对，标记全对，字形正常。没测：Text+ 片段的渲染输出、app 里 ⌘E 这条路径。
+- agent 用的达芬奇命令：`clipkit resolve status`、`resolve still`（`ExportCurrentFrameAsStill` + 播放头下每条轨的文字），`cut export --resolve --json`。`ResolveBridge.run` 是通用的「Python 正文 + JSON 计划 → REPORT 一行 JSON」，新功能照这个加。11-27 只用 CLI 走过一遍：status → export --json（676/676）→ still 看图，全对。
+- 和粗剪不是联动的：每次送都是按当时的 cut.json + 字幕新建时间线。改了**字幕**用 ⇧⌘E / `cut refresh` 原地刷新（Text+ 逐句比对、保留样式；字幕轨整条换）；改了**割点**要 ⌘E 重送（refresh 会比对 V1，对不上就跳过）。app 里 ⇧⌘E 没在真窗口点过，CLI 全测过。
+- 导入时间线改成总导入带时间戳的副本 + 按 ID 认新时间线（原来的「先导入、重名再换名重试」在同一连接里会连环失败，还会把东西加到当前打开的旧时间线上）。
+- 渲染 + 切点爆音检查做过（没问题）；默认字幕样式白字无描边要用户自己设一次。
+- 没验证：app 里按 ⌘E 的那条路径没在真窗口点过（和命令行共用 ResolveBridge）；紧缩版切点在静音里，实测无爆音（手动 X 剪掉的切点可能在说话中间）；没测达芬奇免费版（没有外部脚本，会退回访达）。
 
 ## 8⅞. 剪辑页减输入框（11-26 晚，用户嫌标签 / 备注鸡肋、输入框太多）
 - 用户随后明确：备注「之后可能永远用不到，最多留一个入口」→ 只剩「…› 备注…」；标记没有任何按钮，只有胶片条黄旗 + F 键（粗筛「+」和 agent 的 `cut set --add-note` 会自动带标记）。
@@ -155,3 +160,4 @@ CLIPKIT_SNAPSHOT=/tmp/snap CLIPKIT_SNAPSHOT_STREAM=8Me2smZujGY ClipKit/build/Cli
 2. 翻译流程：LLM 中文初稿（按块，带上下文和弹幕），人在块编辑器里逐条校。
 3. P6：MCP 服务 + 内嵌 agent 面板（让 agent 读 digest / 改 cut / 写译稿）。
 4. 块卡片行可折叠、长度估算统一、法语 CC（后期）。
+- （11-27）yt-dlp 稳健性：①「Requested format is not available」= YouTube 改了 n 验证、旧 yt-dlp 只拿到缩略图 → 自动识别（`Failure.outdated`），用 uv 升级 yt-dlp + yt-dlp-ejs 后重试一次（6 小时节流），`clipkit ytdlp --update/--check <ID>`；② app 分段下载超时 = ffmpeg 不读系统代理 → `Sidecar.systemProxyEnv` 补代理变量 + 网络错误重试 3 次（`Failure.network`、`retryingNetwork`）+ ffmpeg 重连参数。已用 CLI 在去掉代理变量的环境下验证（降级→自动升级取到直链；20 秒分段下载成功）；app 里还没点过。
