@@ -56,6 +56,7 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 |---|---|
 | `probe` / `probe:<ID>` | 权限、代理变量自检；带 ID 时照「转写一段」和「下载割点片段」的参数各真下 10 秒 |
 | `asr:<ID>:<起秒>-<止秒>` | 整条「转写一段」（下载 → ASR → 合并）。配临时 `CLIPKIT_ROOT` 就不写进真的 streams/ |
+| `fetch:<ID>` | 下载割点要用的片段（和导出时自动排的下载一样，只补缺的）。**终端里的 `cut fetch` 会被拦成 not a bot**（读不到 Chrome 登录），要下就走这个。临时 `CLIPKIT_ROOT` 里要软链 `.venv` |
 | `scan:<频道或ID…>` | 批量粗筛进池（`CLIPKIT_JOB_LATEST` 取最近几场） |
 | `comments:<ID,…>` | 只抓评论 |
 

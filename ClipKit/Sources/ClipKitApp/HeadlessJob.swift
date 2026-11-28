@@ -6,7 +6,7 @@ import ClipCore
 ///
 ///     open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=comments:ID1,ID2 --env CLIPKIT_JOB_LOG=/tmp/job.log
 ///
-/// 支持：comments:<ID,…>（只抓评论，纯文字）；scan:<…>（粗筛）；probe[:<ID>]（权限 / 代理 / 分段下载自检）；asr:<ID>:<起秒>-<止秒>（转写一段）。日志逐行写进 CLIPKIT_JOB_LOG，最后一行是 `done` 或 `failed: …`。
+/// 支持：comments:<ID,…>（只抓评论，纯文字）；scan:<…>（粗筛）；probe[:<ID>]（权限 / 代理 / 分段下载自检）；asr:<ID>:<起秒>-<止秒>（转写一段）；fetch:<ID>（下载割点要用的片段，只补缺的）。日志逐行写进 CLIPKIT_JOB_LOG，最后一行是 `done` 或 `failed: …`。
 @MainActor
 enum HeadlessJob {
     static func runIfRequested(_ model: AppModel) async {
@@ -85,6 +85,22 @@ enum HeadlessJob {
                         let key = p.stage + (p.fraction.map { String(format: " %.0f%%", $0 * 100) } ?? "")
                         if last.swap(p.stage) != p.stage || p.stage.contains("重试") || p.detail.contains("重试") {
                             log.write("\(key) \(p.detail.prefix(100))")
+                        }
+                    }
+                    log.write("done")
+                    return true
+                } catch {
+                    log.write("failed: \(error)")
+                    return false
+                }
+            }
+            if parts.count == 2, parts[0] == "fetch" {
+                // 下载割点表要用的片段：fetch:<ID>，和导出时自动排的下载走同一条路（用 app 的登录，终端里会被拦成 not a bot）
+                do {
+                    let last = Last()
+                    try sidecar.run(.fetchCut(id: parts[1])) { p in
+                        if last.swap(p.stage) != p.stage || p.detail.contains("重试") {
+                            log.write("\(p.stage) \(p.detail.prefix(100))")
                         }
                     }
                     log.write("done")

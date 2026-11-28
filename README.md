@@ -233,7 +233,8 @@ ClipKit/.build/release/clipkit embed <ID>                   # 逐分钟嵌入 �
 ClipKit/.build/release/clipkit search <ID> "馬が落ちそう"     # 混合检索台词 + 弹幕
 ClipKit/.build/release/clipkit cut import <ID>              # 手写的 cut.md → cut.json（原文件另存为 cut.draft.md）
 ClipKit/.build/release/clipkit cut fetch <ID> --dry-run     # 看下载计划；去掉 --dry-run 就开始下载
-#   只下还没有的部分（11-28 起）：几个文件拼起来盖住一块就算齐；块拉长只补拉长的那段（和旧文件重叠 1 秒），不重下整块。导出 / 成片预览里跨文件的片段自动拆成几段接上
+#   终端里下载会被 YouTube 拦成 not a bot（读不到 Chrome 登录）→ 让 app 下：open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=fetch:<ID> --env CLIPKIT_JOB_LOG=/tmp/fetch.log
+#   只下还没有的部分（11-28 起）：几个文件拼起来盖住一块就算齐；块拉长只补拉长的那段（和旧文件重叠 1 秒），不重下整块。导出 / 成片预览里跨文件的片段自动拆成几段接上（接缝对齐到帧）。11-28 实测：8EqvMGx7kWI 的 D 出点 34:00 → 35:00，只下 34:04–35:05（42 MB，以前要重下整块约 6 分钟）；送进达芬奇 V1 两段、5:05 接缝前后画面连续，`cut refresh` 认得出（v1Match）
 ClipKit/.build/release/clipkit cut export <ID>              # → export/<ID>_cut(_tight).fcpxml / .srt / .markers.json
 ClipKit/.build/release/clipkit cut export <ID> --resolve    # 导出后直接送进达芬奇当前打开的项目（时间线 + 标记 + 字幕轨，约 5 秒）
 ClipKit/.build/release/clipkit subs <ID> <块> --all         # 某块字幕，带编号（没有就从台词生成初稿）
