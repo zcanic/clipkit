@@ -92,7 +92,8 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
             let lo = max(r.lowerBound, block.start), hi = min(r.upperBound, block.end)
             guard hi > lo else { continue }
             let inRange = { (c: SubCue) in c.start >= lo && c.start < hi }
-            let untouched = cues.filter { inRange($0) && !$0.isProofread && !$0.isTranslated }
+            // 可以换的：没人动过的，以及只有 agent 草稿的（机器译文跟着旧底稿作废，换完重翻；人改过 / 确认过的不碰）
+            let untouched = cues.filter { inRange($0) && ((!$0.isProofread && !$0.isTranslated) || $0.isDraft) }
             guard !untouched.isEmpty else { continue }
             let asrText = norm(transcript.filter { $0.start >= lo && $0.start < hi && isASR($0) }.map(\.text).joined())
             // 没动过的句子文字都在 ASR 里 → 这段早就是 ASR 的，不碰

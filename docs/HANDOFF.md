@@ -37,7 +37,7 @@ VTuber（ミリプロ，主要是鹿乃まほろ）直播切片翻译的工作�
 
 ### 翻译交给 agent（Alma / Claude Code）
 
-技能 `.claude/skills/clip-translate/SKILL.md`（Alma 经 `~/.agents/skills/clip-translate` 软链读同一份）。命令：`subs status` → `subs pack` → `subs set`（带自查）；多 agent 用 `subs plan | alma plan set --file -`。代码在 `ClipCore/Translation.swift`（进度、分段、翻译包、任务计划、术语表解析、自查）。术语表 `glossary.md` 在仓库根。Alma 项目「ClipKit」已建（id `mwzrzxqgs7fid5gm6cn`），默认模型 DeepSeek（magpie 网关）。
+技能 `.claude/skills/clip-translate/SKILL.md`（Alma 经 `~/.agents/skills/clip-translate` 软链读同一份）。命令：`subs status` → `subs pack` → `subs set`（带自查）→ `subs review`（滚窗扫描，多轮多 agent）+ `subs note`；多 agent 用 `subs plan --passes 2 --scanners 2 | alma plan set --file -`。代码在 `ClipCore/Translation.swift`（进度、分段、翻译包、任务计划、术语表解析、自查）和 `ClipCore/Review.swift`（窗口、互斥认领、笔记、扫描包）。扫描状态存在 `streams/<ID>/subs/<块>.review/`，app 不读它。术语表 `glossary.md` 在仓库根。标准流程：`ClipCore/AgentSOP.swift` 填 `.claude/skills/clip-translate/prompts/*.md` 模板、找 Alma 里路径等于仓库根的项目、`alma thread spawn`；CLI `clipkit alma`，app 块头 ✦ 菜单（`AgentMenu.swift`）同一条路。Alma 项目「ClipKit」已建（id `mwzrzxqgs7fid5gm6cn`），默认模型 DeepSeek（magpie 网关）。
 
 ## 4. 怎么跑
 
@@ -103,6 +103,7 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 - 达芬奇里有测试项目「ClipKit 测试 1128」（一堆测试时间线，含压力测试留下的空字幕时间线），**没删**，等用户决定。1126 的测试项目已删。
 
 ## 7. 已验证 / 没验证
+- 滚窗扫描（11-28）：8 个线程同时抢窗口不重复、过期认领能放出、40 条笔记并发追加不丢（单测）；命令行在副本上走通（领 / 记 / done / progress / status / plan）。**没验证**：Alma 里真的几个 agent 一起扫、联网查证的效果（按用户要求没替他检查译文）。
 - 翻译桥（11-28）：Alma 线程翻 8EqvMGx7kWI D 块 37 句草稿、按自查改到干净 ✅。**没验证**：`subs plan` 交给 `alma plan set` / `claim` / `submit` 的整条多 agent 流程（只测了生成的 JSON 结构）；长块（几百句）分多段时的连贯性。
 
 **已验证**
@@ -139,3 +140,5 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 3. 前台确认 ⌘E / ⇧⌘E、块内剪切手感（§7 没验证的那些）。
 4. 粗筛池的对比表进 app 的体验打磨；多场排序。
 5. P6：MCP 服务 + 内嵌 agent 面板。
+
+- 剪辑页（11-28）：换块画面不闪：同一个文件只 seek 不重建播放器；换文件用常驻的 `PlayerHost`（两层 AVPlayerLayer，新层 `isReadyForDisplay` 后才拿掉旧层，关掉隐式动画，不淡入）。「跳过剪掉的」两态同图标同字数固定高，条不再变高；安静按钮按下 0.95 弹簧缩放。只用快照看过版面 ✅；**没验证**：真机换块（本地视频跨文件）是否完全不闪、✦ 菜单在 app 里实际开 Alma 线程（命令行 `clipkit alma --print` 和单测过了）。

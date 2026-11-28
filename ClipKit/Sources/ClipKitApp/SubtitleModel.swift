@@ -133,13 +133,20 @@ final class SubtitleEditor {
     // MARK: 播放：本地视频 → 本地音频（画面用故事板）→ 串流
 
     private func setupPlayer(stream: StreamData, seg: CutSegment) {
-        teardownPlayer()
         if let m = LocalMedia.find(streamDir: stream.dir, from: seg.start, to: seg.end) {
+            // 换块时同一个文件：留着播放器，只跳过去（不重建、画面不黑一下）
+            if m == media, let p = player {
+                p.pause(); playing = false; stopAt = nil
+                seek(seg.start)
+                return
+            }
+            // 换文件：直接换上新播放器，不先置空（置空那一帧画面会跳成故事板再跳回来）。画面那边等新的一帧出来才换掉旧的
             media = m
             attach(AVPlayer(url: m.url))
             seek(seg.start)
             return
         }
+        teardownPlayer()
         // 没有本地媒体：串流（需要 cookie）
         let sidecar = app!.sidecar, sid = stream.id
         message = "没有本地素材，正在获取串流…"
@@ -157,6 +164,10 @@ final class SubtitleEditor {
     }
 
     private func attach(_ p: AVPlayer) {
+        if let o = timeObserver { player?.removeTimeObserver(o) }
+        timeObserver = nil
+        player?.pause()
+        playing = false; stopAt = nil
         player = p
         if lastWidth > 0 { spectroKey = ""; requestSpectrogram(width: lastWidth) }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in

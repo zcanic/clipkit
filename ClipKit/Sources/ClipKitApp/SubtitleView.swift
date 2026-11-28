@@ -68,9 +68,9 @@ struct SubtitleViewer: View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
                 Color.black
-                if let p = editor.player, editor.media?.hasVideo == true {
-                    BarePlayerView(player: p)
-                } else {
+                // 画面常驻：换块 / 换文件时不重建视图，新播放器出第一帧才换掉旧画面（不淡入、不黑一下）
+                PlayerHost(player: editor.media?.hasVideo == true ? editor.player : nil)
+                if editor.media?.hasVideo != true {
                     // 只有音频：画面用故事板跟随播放头
                     FrameView(image: model.thumbs.frame(at: editor.time, large: true))
                 }
@@ -113,13 +113,87 @@ struct SubtitleViewer: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize()
                 }
                 Spacer()
-                Toggle(isOn: $editor.skipCuts) { Label("跳过剪掉的", systemImage: "scissors") }
-                    .toggleStyle(.button).buttonStyle(.quietCompact).fixedSize()
-                    .help("播放时跳过斜纹里的部分，看到的就是成片里的样子")
+                SkipCutsButton(editor: editor)
                 ShortcutHelp(editor: editor)
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
         }
+    }
+}
+
+/// 常驻的画面：两层 AVPlayerLayer 双缓冲。换播放器时新层垫在旧层下面，等它 `isReadyForDisplay`（第一帧解出来）
+/// 再把旧层拿掉，整个过程关掉隐式动画：没有黑帧、没有淡入淡出，也不重建 NSView。
+struct PlayerHost: NSViewRepresentable {
+    let player: AVPlayer?
+    func makeNSView(context: Context) -> PlayerLayerView { let v = PlayerLayerView(); v.show(player); return v }
+    func updateNSView(_ v: PlayerLayerView, context: Context) { v.show(player) }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PlayerLayerView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 320, height: proposal.height ?? 180)
+    }
+}
+
+final class PlayerLayerView: NSView {
+    private var shown: AVPlayerLayer?
+    private var incoming: AVPlayerLayer?
+    private var ready: NSKeyValueObservation?
+    private var generation = 0
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let root = CALayer()
+        root.backgroundColor = NSColor.black.cgColor
+        layer = root; wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric) }
+
+    func show(_ p: AVPlayer?) {
+        if p === (incoming ?? shown)?.player { return }
+        ready = nil
+        still { incoming?.removeFromSuperlayer() }
+        incoming = nil
+        guard let p else {
+            still { shown?.removeFromSuperlayer() }
+            shown = nil
+            return
+        }
+        let l = AVPlayerLayer(player: p)
+        l.videoGravity = .resizeAspect
+        l.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "opacity": NSNull()]
+        still { l.frame = bounds; layer?.insertSublayer(l, at: 0) }   // 垫在旧画面下面
+        if shown == nil || l.isReadyForDisplay { promote(l); return }
+        incoming = l
+        generation += 1
+        let g = generation
+        ready = l.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.promoteIfReady(g) }
+        }
+        // 素材打不开也别一直挂着旧画面
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            self?.promoteIfReady(g, force: true)
+        }
+    }
+
+    private func promoteIfReady(_ g: Int, force: Bool = false) {
+        guard g == generation, let l = incoming, force || l.isReadyForDisplay else { return }
+        promote(l)
+    }
+
+    private func promote(_ l: AVPlayerLayer) {
+        ready = nil
+        let old = shown
+        still { old?.removeFromSuperlayer() }
+        shown = l; incoming = nil
+    }
+
+    override func layout() {
+        super.layout()
+        still { for s in layer?.sublayers ?? [] { s.frame = bounds } }
+    }
+
+    private func still(_ body: () -> Void) {
+        CATransaction.begin(); CATransaction.setDisableActions(true); body(); CATransaction.commit()
     }
 }
 
@@ -368,6 +442,7 @@ struct BlockHeader: View {
                     .fixedSize()
                     .help("中文 \(p.translated)/\(p.total) · 日语校对 \(p.proofread)/\(p.total)")
                 }
+                AgentMenu(model: model, seg: seg)
                 Menu {
                     Button("在侦察里看这一块") { model.showInScout(seg.id) }
                     Button("备注…") { editingNote = true }
@@ -437,6 +512,31 @@ struct EdgeNudgeKeys: View {
                 }
             }
             .onDisappear { if let m = monitor { NSEvent.removeMonitor(m) }; monitor = nil }
+    }
+}
+
+/// 播放时跳不跳过剪掉的部分。Toggle 套 ButtonStyle 拿不到开关状态，开 / 关看起来一样（用户以为没反应），
+/// 所以做成按钮：开着是蓝底「跳过剪掉的」，关着是普通的「剪掉的也播」。
+struct SkipCutsButton: View {
+    @Bindable var editor: SubtitleEditor
+    var body: some View {
+        let on = editor.skipCuts
+        Button { editor.skipCuts.toggle() } label: {
+            // 两种状态同一个图标、同样字数、固定行高：切换时条的高度和按钮宽度都不变
+            Label {
+                Text(on ? "跳过剪掉的" : "剪掉的也播").contentTransition(.identity)
+            } icon: {
+                Image(systemName: "scissors")
+                    .symbolEffect(.bounce.down, options: .speed(1.6), value: on)
+            }
+            .frame(height: 18)
+        }
+        .buttonStyle(QuietButtonStyle(prominent: on, compact: true))
+        .fixedSize()
+        .help(on ? "现在：播放时跳过斜纹里的部分，看到的就是成片的样子。点一下改成连剪掉的一起播"
+                 : "现在：剪掉的部分也播（画面左上角标「已剪掉」）。点一下改成跳过")
+        .accessibilityLabel("跳过剪掉的部分")
+        .accessibilityValue(on ? "开" : "关")
     }
 }
 

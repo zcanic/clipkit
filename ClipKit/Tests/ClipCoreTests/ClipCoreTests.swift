@@ -376,6 +376,18 @@ import Testing
         // ASR 没覆盖的时段不动
         var doc2 = SubtitleDoc.draft(transcript: yt, streamID: "X", block: block)
         #expect(doc2.adoptASR(transcript: asr, asrCoverage: [30...60], isASR: isASR, block: block) == 0)
+
+        // agent 在 YouTube 底稿上写的草稿：跟着换掉（中文作废）；人确认过的照样留
+        var doc3 = SubtitleDoc.draft(transcript: yt, streamID: "X", block: block)
+        _ = doc3.apply([(1, "机器一"), (2, "机器二"), (3, "机器三")], field: .zh)
+        doc3.cues[1].draft = nil                     // 第二句人确认了
+        #expect(doc3.adoptASR(transcript: asr, asrCoverage: [0...30], isASR: isASR, block: block) == 2)
+        #expect(doc3.cues.map(\.asr) == ["えーえすあーる一", "ゆーちゅーぶ二", "えーえすあーる三"])
+        #expect(doc3.cues.map(\.zh) == ["", "机器二", ""])
+        // 在 ASR 底稿上重翻的草稿，下次打开不会再被换掉
+        _ = doc3.apply([(1, "新一"), (3, "新三")], field: .zh)
+        #expect(doc3.adoptASR(transcript: asr, asrCoverage: [0...30], isASR: isASR, block: block) == 0)
+        #expect(doc3.cues.map(\.zh) == ["新一", "机器二", "新三"])
     }
 
     @Test func edgeShortcutTargetsLineAtPlayheadOrNext() {
@@ -750,5 +762,81 @@ import Testing
         #expect(task.blocks[1].type == "review" && task.blocks[1].deps == ["P1"])
         for i in 70..<130 { done.cues[i].zh = "好" }
         #expect(Translation.plan(stream: s, blocks: [(seg, done)], size: 60, cli: "k", root: "/r").tasks.isEmpty)
+    }
+}
+
+@Suite struct ReviewTests {
+    @Test func windowsOverlapAndCoverEverything() {
+        let w = Review.windows(count: 100, size: 30, overlap: 10)
+        #expect(w.first == 1...30 && w[1] == 21...50)
+        #expect(w.last?.upperBound == 100)
+        #expect(zip(w, w.dropFirst()).allSatisfy { $0.upperBound - $1.lowerBound + 1 == 10 || $1.upperBound == 100 })
+        #expect(Review.windows(count: 39, size: 30, overlap: 10) == [1...30, 21...39])
+        #expect(Review.windows(count: 33, size: 30, overlap: 10) == [1...33])   // 剩下的不到半个窗口，并进前一个
+        #expect(Review.windows(count: 12) == [1...12])
+    }
+
+    @Test func claimsAreExclusiveAndExpire() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rv-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let w = Review.windows(count: 70)                      // 1-30 21-50 41-70
+        // 8 个 agent 同时抢：每个窗口正好被一个人拿到
+        let got = UnsafeMutableBufferPointer<ClosedRange<Int>?>.allocate(capacity: 8)
+        defer { got.deallocate() }
+        DispatchQueue.concurrentPerform(iterations: 8) { k in
+            got[k] = try? Review.claimNext(dir, block: "D", pass: 1, windows: w, agent: "a\(k)")
+        }
+        let taken = got.compactMap { $0 }
+        #expect(taken.count == 3 && Set(taken.map(\.lowerBound)) == [1, 21, 41])
+        #expect(try Review.claimNext(dir, block: "D", pass: 1, windows: w, agent: "late") == nil)
+        // 第 2 轮是独立的
+        #expect(try Review.claimNext(dir, block: "D", pass: 2, windows: w, agent: "b") == 1...30)
+        // 扫完一个；另外两个过期后可以重新认领
+        try Review.markDone(dir, block: "D", pass: 1, window: 1...30, agent: "a0")
+        let later = Date().addingTimeInterval(Review.staleAfter + 60)
+        #expect(Review.state(dir, block: "D", pass: 1, window: 1...30, now: later) == .done)
+        #expect(try Review.claimNext(dir, block: "D", pass: 1, windows: w, agent: "c", now: later) == 21...50)
+        #expect(Review.progress(dir, block: "D", pass: 1, windows: w).done == 1)
+        #expect(Review.passes(dir, block: "D") == 2)
+    }
+
+    @Test func notesAppendConcurrently() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rv-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        DispatchQueue.concurrentPerform(iterations: 40) { k in
+            try? Review.append(dir, block: "D", Review.Note(pass: 1, agent: "a\(k % 4)", line: k + 1, kind: .lookup,
+                                                            text: String(repeating: "查", count: 200), source: "https://example.com/\(k)"))
+        }
+        let notes = Review.notes(dir, block: "D")
+        #expect(notes.count == 40 && Set(notes.map(\.line)).count == 40)
+    }
+
+    @Test func lintFlagsCommas() {
+        var doc = SubtitleDoc(streamID: "X", blockID: "D", blockStart: 0, blockEnd: 10, cues: [
+            SubCue(start: 0, end: 1, asr: "a", zh: "不对，是持续伤害"),
+            SubCue(start: 1, end: 2, asr: "b", zh: "不对 是持续伤害"),
+        ])
+        doc.cues[0].draft = true
+        let issues = Translation.lint([1, 2], doc: doc, glossary: nil)
+        #expect(issues.contains { $0.contains("逗号") && $0.hasSuffix("：1") })
+    }
+}
+
+@Suite struct AgentSOPTests {
+    @Test func templatesFillEveryPlaceholder() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var p = AgentSOP.Params(streamID: "X1", title: "【Minecraft】テスト配信", blocks: ["A", "D"], someBlocks: true,
+                                lines: 120, clipkit: "/k", root: root.path)
+        p.name = "X1 翻译 1"
+        for role in AgentSOP.Role.allCases {
+            let (title, prompt) = try AgentSOP.render(role, p)
+            #expect(!prompt.contains("{{"), "\(role) 还有没填的空")
+            #expect(!title.isEmpty)
+        }
+        let (_, c) = try AgentSOP.render(.coordinator, p)
+        #expect(c.contains("/k alma X1 --blocks A,D --role translate"))
+        p.someBlocks = false
+        let (_, all) = try AgentSOP.render(.coordinator, p)
+        #expect(all.contains("/k alma X1 --role translate"))
     }
 }

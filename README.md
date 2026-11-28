@@ -172,11 +172,23 @@ $K subs status [<ID>]                     # 每块：句数 · 要翻 · 待审 
 $K subs pack <ID> <块>                    # 翻译包：下一段还有空句的（约 60 句，在长停顿处断开）
 $K subs pack <ID> <块> --from 41 --to 80  # 指定范围；--chat 0 不带弹幕；--chunks 只列分段
 $K subs set <ID> <块> < zh.tsv            # 写回草稿；输出末尾「自查」列出句尾句号、标点叠在一起、超过 24 字、没照术语表的句子
-$K subs plan <ID> [--blocks A,D] | alma plan set --file -   # 拆成 Alma 任务计划：每块每段一个翻译项 + 一个审校项
+$K subs review <ID> <块> --pass 1 --agent s1   # 滚窗扫描：认领下一个没人扫的窗口（30 句、重叠 10），出扫描包
+$K subs review <ID> <块> --pass 1 --agent s1 --done 21-50   # 这个窗口扫完；--progress 看这一轮每个窗口的状态
+$K subs note <ID> <块> <编号> "…" --kind 问题|已改|查证|备注 [--source 网址]   # 扫描笔记（不改字幕）；subs notes 列出
+$K subs plan <ID> [--blocks A,D] [--passes 2] [--scanners 2] | alma plan set --file -   # Alma 任务计划：翻译项 → 每轮几个扫描员 → 审校
 ```
 
 - **翻译包**一次给全：块标题 / 备注 / 标记、`glossary.md`、前文 6 句（已译的，保持连贯）、要翻的句子（编号 · 时刻 · 日语 · 现有中文 · 状态：空 / 草稿 / 定稿）、后文 3 句、同时段弹幕（去重计数，多了均匀抽样，刷屏的梗优先）、写回命令。agent 不用再一条条跑 `window`。
+- **三步**：翻译（求全，拿不准的先写最可能的再记笔记）→ 滚窗扫描（求准，可以多轮、多个 agent 同时）→ 用户在 app 里审「待审」、看 `subs notes`。
+- **滚窗扫描**：窗口 30 句、相邻重叠 10 句（每句至少两个窗口看到，跨窗口的长句不漏）。扫描包比翻译包多了整场背景（标题、频道、简介、所在章节、评论里点到这段的高赞评论）、窗口前后各 80 句已译中文（看一致性）、机检、**之前几轮和别的 agent 的笔记**（挂在对应句子下）。认领用 O_EXCL 建 `subs/<块>.review/p<轮>_<起>-<止>.claim`，几个 agent 同时抢也只有一个拿到；30 分钟没 `--done` 放出来；笔记 `notes.jsonl` O_APPEND 追加。第 2 轮看第 1 轮的笔记，重点看「问题」解决没有。
+- **联网查证**：专有名词（人名、游戏里的东西、梗、歌名）上网查，记「查证」笔记带来源，固定译法进 glossary.md。Alma 用 web-search / web-fetch 技能，Claude Code 用 WebSearch。
+- **标点**：不用逗号，句中停顿用空格；句尾不加句号（自查会标出逗号和句号）。
+- **底稿来源**：字幕初稿在有 ASR 的时段用 ASR，没有的用 YouTube 自动字幕。翻译包 / 扫描包里 YouTube 来源的句子状态后面带「·YT」，包头提醒 agent 别全信日语。后来跑了 ASR：app 打开那一块、或 clipkit 读这一块（`subs show/pack/review`）时，ASR 覆盖的时段里**没人动过的句子和只有 agent 草稿的句子**换成 ASR（机器草稿作废、要重翻），人改过 / 确认过的不碰；编号变了，旧的扫描记录挪到 `subs/<块>.review.before-asr-<时间>`。11-28：8EqvMGx7kWI 的 D、B 和 McUkLff3U8U 全场原来大多是 YouTube 字幕，补跑 ASR 后换掉（D 上 Alma 写的 37 句草稿随之作废）。
 - **术语表** `glossary.md`：一行「日语 → 中文（说明）」，日语几种写法用 ／ 分隔，可接受的中文用 、分隔。翻译包整份带上，自查按它核对。agent 遇到新的固定译法会加在末尾，审稿时看一眼。
+- **标准流程（SOP）入口**：提示词模板在 `.claude/skills/clip-translate/prompts/`（`coordinator` 统筹 / `translate-worker` / `scan-worker` / `rescan`，`{{ID}}` `{{BLOCKS}}` 之类的空由 clipkit 填），改流程就改这几个文件。
+  - app：剪辑页块头 ✦ 菜单 →「交给 Alma：翻译这一块 / 整场 / 再扫一轮」「复制提示词」「编辑提示词模板」。
+  - 命令行：`$K alma <ID> [--blocks A,D]`（开统筹线程：开 3 个翻译工人 → 每轮 2 个扫描工人扫 2 轮 → 审校 → 汇报）；`--role translate|scan|rescan` 开单个工人，`--print` 只看提示词。不用 `alma plan`（计划绑线程，工人领不到）。
+  - 翻译工人之间靠 `subs pack <ID> <块> --claim --agent 名字` 互斥认领分段，翻完 `--done 起-止`（记在 `<块>.review/p0_*`）。
 - **Alma**（alma.now）：项目「ClipKit」指向这个目录（`alma project list`）；默认模型走本机 magpie 网关（`magpie:group/ds-free`，DeepSeek）。在 Alma 里说「翻译 8EqvMGx7kWI 的 D 块」就会用这个技能。命令行开一个线程：`alma thread spawn --project <项目ID> "翻译 D" "用 clip-translate 技能……"`，`alma thread wait <线程ID>` 等它做完。
 - 11-28 实测（8EqvMGx7kWI D，39 句，DeepSeek）：8 秒写完 37 句草稿（2 句单字语气留空），自己列了拿不准的 4 句（ASR 糊掉的、「トル」），往术语表加了 3 条。但 17 句句尾带句号、一句和自己加的术语表冲突——加了自查之后让它再过一遍，第二轮干净。弱一点的模型读规范容易忘，靠写回时的自查兜住。
 

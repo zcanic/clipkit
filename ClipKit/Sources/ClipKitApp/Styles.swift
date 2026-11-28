@@ -33,6 +33,9 @@ struct QuietButtonStyle: ButtonStyle {
                 }
                 .opacity(enabled ? 1 : 0.4)
                 .contentShape(RoundedRectangle(cornerRadius: 6))
+                // 微交互：按下轻轻一沉（只缩放、不改透明度不加模糊），松手弹回；悬停的浅底立刻出现，不做渐变
+                .scaleEffect(configuration.isPressed ? 0.95 : 1)
+                .animation(.spring(response: 0.18, dampingFraction: 0.7), value: configuration.isPressed)
                 .onHover { hover = $0 }
         }
     }

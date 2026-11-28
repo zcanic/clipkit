@@ -7,7 +7,7 @@ struct ClipKitCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "clipkit",
         abstract: "直播切片工作台：侦察、摘要、窗口。所有命令加 --json 输出给 agent 的格式。",
-        subcommands: [Add.self, ImportCookies.self, ASR.self, Embed.self, Search.self, CutCommand.self, Subs.self, List.self, Digest.self, Window.self, Peaks.self, TriageCommand.self, ScanCommand.self, CommentsCommand.self, LoudnessCommand.self, ResolveCommand.self, YtdlpCommand.self]
+        subcommands: [Add.self, ImportCookies.self, ASR.self, Embed.self, Search.self, CutCommand.self, Subs.self, AlmaCommand.self, List.self, Digest.self, Window.self, Peaks.self, TriageCommand.self, ScanCommand.self, CommentsCommand.self, LoudnessCommand.self, ResolveCommand.self, YtdlpCommand.self]
     )
 }
 
@@ -569,7 +569,7 @@ enum AppTitle {
 struct Subs: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "字幕：每个割点块一份 subs/<块>.json（ASR 原文 / 日语校对 / 中文）",
-        subcommands: [SubsShow.self, SubsSet.self, SubsStatus.self, SubsPack.self, SubsPlan.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
+        subcommands: [SubsShow.self, SubsSet.self, SubsClear.self, SubsStatus.self, SubsPack.self, SubsReview.self, SubsNote.self, SubsNotes.self, SubsPlan.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
 }
 
 struct SubsShow: ParsableCommand {
@@ -582,10 +582,7 @@ struct SubsShow: ParsableCommand {
     func run() throws {
         let s = try common.library.load(id)
         guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }) else { throw ValidationError("割点表里没有 \(block)") }
-        let doc: SubtitleDoc
-        if let d = SubtitleDoc.load(s.dir, block: block) { doc = d } else {
-            doc = SubtitleDoc.draft(stream: s, block: seg); try doc.save(to: s.dir)
-        }
+        let doc = try subsDoc(s, seg)
         if common.json { return try emit(doc) }
         if tsv {
             func clean(_ t: String) -> String { t.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
@@ -646,13 +643,53 @@ func clipkitPath(_ lib: Library) -> String {
 }
 
 /// 有字幕文件就读，没有就从台词生成初稿并保存（和 subs show 一样）
+/// 读的时候也像 app 打开一块那样套用新的 ASR：ASR 覆盖到的时段里，没人动过的句子和只有 agent 草稿的句子换成 ASR（草稿作废，要重翻）
 func subsDoc(_ s: StreamData, _ seg: CutSegment) throws -> SubtitleDoc {
-    if let d = SubtitleDoc.load(s.dir, block: seg.id) { return d }
-    let d = SubtitleDoc.draft(stream: s, block: seg); try d.save(to: s.dir); return d
+    guard var d = SubtitleDoc.load(s.dir, block: seg.id) else {
+        let d = SubtitleDoc.draft(stream: s, block: seg); try d.save(to: s.dir); return d
+    }
+    let n = d.adoptASR(from: s, block: seg)
+    if n > 0 {
+        try d.save(to: s.dir)
+        let old = Review.archive(s.dir, block: seg.id)
+        print("（\(seg.id) 有新的 ASR：换掉了 \(n) 句 YouTube 底稿，上面的 agent 草稿作废了，句子编号也变了"
+              + (old.map { "；旧的扫描记录挪到了 subs/\($0.lastPathComponent)，要重新翻、重新扫" } ?? "") + "）\n")
+    }
+    return d
 }
 
 func glossary(_ lib: Library) -> String? {
     try? String(contentsOf: lib.root.appendingPathComponent("glossary.md"), encoding: .utf8)
+}
+
+struct SubsClear: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "clear", abstract: "清掉 agent 草稿（中文和日语校对），人写过 / 确认过的不碰；旧的扫描记录归档。用来让 agent 从头重翻")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument(help: "哪些块；不给就是割点表里所有块") var blocks: [String] = []
+    @Flag(help: "只显示会清掉多少，不写") var dryRun = false
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let cut = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+        var seen = Set<String>()
+        let segs = cut.segments.filter { (blocks.isEmpty || blocks.contains($0.id)) && seen.insert($0.id).inserted }
+        if let bad = blocks.first(where: { b in !segs.contains { $0.id == b } }) { throw ValidationError("割点表里没有 \(bad)") }
+        for seg in segs {
+            guard var doc = SubtitleDoc.load(s.dir, block: seg.id) else { print("\(seg.id)：还没有字幕"); continue }
+            var n = 0
+            for i in doc.cues.indices where doc.cues[i].isDraft {
+                doc.cues[i].zh = ""; doc.cues[i].ja = ""; doc.cues[i].draft = nil; n += 1
+            }
+            let kept = doc.cues.filter(\.isTranslated).count
+            if !dryRun {
+                if n > 0 { try doc.save(to: s.dir) }
+                let old = Review.archive(s.dir, block: seg.id, reason: "before-clear")
+                print("\(seg.id)：清掉 \(n) 句草稿，留下 \(kept) 句人写的" + (old.map { "；扫描记录挪到 subs/\($0.lastPathComponent)" } ?? ""))
+            } else {
+                print("\(seg.id)：会清掉 \(n) 句草稿，留下 \(kept) 句人写的")
+            }
+        }
+    }
 }
 
 struct SubsStatus: ParsableCommand {
@@ -674,7 +711,19 @@ struct SubsStatus: ParsableCommand {
         var last = ""
         for r in rows {
             if r.stream != last { print("== \(r.stream)"); last = r.stream }
-            let body = r.hasSubs ? "\(r.total) 句 · 要翻 \(r.todo) · 待审 \(r.drafts) · 定稿 \(r.done)" : "还没有字幕（subs pack / show 时生成初稿）"
+            var body = r.hasSubs ? "\(r.total) 句 · 要翻 \(r.todo) · 待审 \(r.drafts) · 定稿 \(r.done)" : "还没有字幕（subs pack / show 时生成初稿）"
+            if r.hasSubs, let s = try? lib.load(r.stream) {
+                let passes = Review.passes(s.dir, block: r.block)
+                if passes > 0 {
+                    let w = Review.windows(count: r.total)
+                    body += " · 扫描 " + (1...passes).map { p -> String in
+                        let g = Review.progress(s.dir, block: r.block, pass: p, windows: w)
+                        return "第\(p)轮 \(g.done)/\(g.total)" + (g.claimed > 0 ? "（\(g.claimed) 个在扫）" : "")
+                    }.joined(separator: " ")
+                    let notes = Review.notes(s.dir, block: r.block)
+                    if !notes.isEmpty { body += " · 笔记 \(notes.count)（问题 \(notes.filter { $0.kind == .issue }.count)）" }
+                }
+            }
             print("  \(r.block)\(r.enabled ? "" : "（不在成片）")  \(r.title.prefix(30))  \(body)")
         }
     }
@@ -690,6 +739,9 @@ struct SubsPack: ParsableCommand {
     @Option(help: "不给范围时每段约多少句") var size = 60
     @Option(help: "最多放多少种弹幕（0 = 不放）") var chat = 80
     @Flag(help: "列出这一块的分段（编号范围），不出包") var chunks = false
+    @Flag(help: "认领下一段还有空句、没人在翻的（几个翻译工人同时翻一块时用，互斥）") var claim = false
+    @Option(help: "认领 / --done 时写的名字") var agent = "agent"
+    @Option(help: "把认领的这一段标记为翻完（如 1-60）") var done: String?
     func run() throws {
         let lib = common.library
         let s = try lib.load(id)
@@ -701,11 +753,137 @@ struct SubsPack: ParsableCommand {
             for r in parts { print("\(r.lowerBound)-\(r.upperBound)") }
             return
         }
+        // 翻译的认领记在扫描记录同一个目录，第 0 轮
+        if let done {
+            let r = try parseRange(done)
+            try Review.markDone(s.dir, block: block, pass: 0, window: r, agent: agent)
+            let left = doc.cues.filter { !$0.isTranslated }.count
+            print("\(block) \(r.lowerBound)-\(r.upperBound) 翻完 · 这一块还有 \(left) 句空")
+            return
+        }
+        if claim {
+            let open = parts.filter { r in r.contains { !doc.cues[$0 - 1].isTranslated } }
+            guard let r = try Review.claimNext(s.dir, block: block, pass: 0, windows: open, agent: agent) else {
+                let busy = open.filter { Review.state(s.dir, block: block, pass: 0, window: $0) == .claimed }.count
+                print(busy > 0 ? "这一块的翻译都领完了（\(busy) 段别人在翻）" : "这一块的翻译都领完了")
+                return
+            }
+            print("认领了 \(block) \(r.lowerBound)-\(r.upperBound)。翻完写回后：\(clipkitPath(lib)) subs pack \(id) \(block) --agent \"\(agent)\" --done \(r.lowerBound)-\(r.upperBound)\n")
+            print(Translation.pack(stream: s, seg: seg, doc: doc, from: r.lowerBound, to: r.upperBound, glossary: glossary(lib), chatLimit: chat, command: clipkitPath(lib)))
+            return
+        }
         // 不给范围：从第一个还有空句 / 草稿的分段开始
         let a = from ?? parts.first { r in r.contains { !doc.cues[$0 - 1].isTranslated || doc.cues[$0 - 1].isDraft } }?.lowerBound ?? 1
         let b = to ?? parts.first { $0.contains(a) }?.upperBound ?? doc.cues.count
         print(Translation.pack(stream: s, seg: seg, doc: doc, from: a, to: b, glossary: glossary(lib), chatLimit: chat, command: clipkitPath(lib)))
     }
+}
+
+func parseRange(_ s: String) throws -> ClosedRange<Int> {
+    let p = s.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    guard p.count == 2, p[0] >= 1, p[1] >= p[0] else { throw ValidationError("范围要写成 起-止，如 21-50") }
+    return p[0]...p[1]
+}
+
+struct SubsReview: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "review", abstract: """
+        翻译后的滚窗扫描：认领下一个没人扫的窗口（默认 30 句、相邻重叠 10 句），给出扫描包（整场背景、评论、窗口外的中文、机检、之前的笔记、弹幕）。        几个 agent 可以同时跑，认领互斥；--pass 2、3… 是再扫一轮。--done 标记扫完，--progress 看进度
+        """)
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Option(help: "第几轮") var pass = 1
+    @Option(help: "扫描员的名字（写进认领和笔记）") var agent = "agent"
+    @Option(help: "每个窗口多少句") var size = 30
+    @Option(help: "相邻窗口重叠多少句") var overlap = 10
+    @Option(help: "不认领，直接看这个范围（如 21-50）") var window: String?
+    @Option(help: "把这个窗口标记为扫完（如 21-50）") var done: String?
+    @Flag(help: "列出这一轮每个窗口的状态") var progress = false
+    @Option(help: "最多放多少种弹幕") var chat = 60
+    func run() throws {
+        let lib = common.library
+        let s = try lib.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }) else { throw ValidationError("割点表里没有 \(block)") }
+        let doc = try subsDoc(s, seg)
+        let windows = Review.windows(count: doc.cues.count, size: size, overlap: overlap)
+        if let done {
+            let r = try parseRange(done)
+            try Review.markDone(s.dir, block: block, pass: pass, window: r, agent: agent)
+            let g = Review.progress(s.dir, block: block, pass: pass, windows: windows)
+            print("第 \(pass) 轮 \(r.lowerBound)-\(r.upperBound) 扫完 · 这一轮 \(g.done)/\(g.total)" + (g.claimed > 0 ? "，\(g.claimed) 个在扫" : ""))
+            return
+        }
+        if progress {
+            let rows = windows.map { (r: $0, state: Review.state(s.dir, block: block, pass: pass, window: $0)) }
+            struct Row: Encodable { let from: Int, to: Int, state: String }
+            if common.json { return try emit(rows.map { Row(from: $0.r.lowerBound, to: $0.r.upperBound, state: $0.state.rawValue) }) }
+            for row in rows { print("\(row.r.lowerBound)-\(row.r.upperBound)\t\(["open": "没人扫", "claimed": "在扫", "done": "扫完"][row.state.rawValue]!)") }
+            return
+        }
+        let r: ClosedRange<Int>
+        if let window { r = try parseRange(window) } else {
+            guard let got = try Review.claimNext(s.dir, block: block, pass: pass, windows: windows, agent: agent) else {
+                let g = Review.progress(s.dir, block: block, pass: pass, windows: windows)
+                print(g.claimed > 0
+                      ? "第 \(pass) 轮没有空窗口了：\(g.done)/\(g.total) 扫完，\(g.claimed) 个别人在扫（认领超过 30 分钟没扫完会放出来）"
+                      : "第 \(pass) 轮扫完了（\(g.total) 个窗口）。要再扫一轮就 --pass \(pass + 1)")
+                return
+            }
+            r = got
+        }
+        print(Review.pack(stream: s, seg: seg, doc: doc, window: r, pass: pass, agent: agent, glossary: glossary(lib),
+                          notes: Review.notes(s.dir, block: block), chatLimit: chat, command: clipkitPath(lib)))
+    }
+}
+
+struct SubsNote: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "note", abstract: "扫描笔记：记一句的问题 / 改动 / 查证结果，后面的扫描和用户都看得到（不改字幕）")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Argument(help: "第几句（和 subs set 同一套编号）") var line: Int
+    @Argument(help: "内容") var text: String
+    @Option(help: "问题 / 已改 / 查证 / 备注") var kind = "问题"
+    @Option(help: "第几轮") var pass = 1
+    @Option(help: "谁记的") var agent = "agent"
+    @Option(help: "查证的来源（网址等）") var source: String?
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let k = Review.Note.Kind(rawValue: kind) else {
+            throw ValidationError("--kind 只能是 " + Review.Note.Kind.allCases.map(\.rawValue).joined(separator: " / "))
+        }
+        guard let doc = SubtitleDoc.load(s.dir, block: block) else { throw ValidationError("\(block) 还没有字幕") }
+        guard line >= 1, line <= doc.cues.count else { throw ValidationError("编号超出范围（1–\(doc.cues.count)）") }
+        try Review.append(s.dir, block: block, Review.Note(pass: pass, agent: agent, line: line, kind: k, text: text, source: source))
+        print("记下了：\(block) 第 \(line) 句 [\(k.rawValue)]")
+    }
+}
+
+struct SubsNotes: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "notes", abstract: "列出某块的扫描笔记（按句子编号）")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Option(help: "只看这一种：问题 / 已改 / 查证 / 备注") var kind: String?
+    func run() throws {
+        let s = try common.library.load(id)
+        let notes = Review.notes(s.dir, block: block).filter { kind == nil || $0.kind.rawValue == kind }.sorted { ($0.line, $0.time) < ($1.line, $1.time) }
+        if common.json { return try emit(notes) }
+        if notes.isEmpty { print("\(block) 没有扫描笔记"); return }
+        let doc = SubtitleDoc.load(s.dir, block: block)
+        var last = 0
+        for n in notes {
+            if n.line != last, let c = doc?.cues[safe: n.line - 1] {
+                print("\(n.line)  \(c.japanese)  ｜ \(c.zh)")
+                last = n.line
+            }
+            print("    第\(n.pass)轮 \(n.agent) [\(n.kind.rawValue)] \(n.text)\(n.source.map { "（\($0)）" } ?? "")")
+        }
+    }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
 
 struct SubsPlan: ParsableCommand {
@@ -714,6 +892,8 @@ struct SubsPlan: ParsableCommand {
     @Argument var id: String
     @Option(help: "只要这些块，逗号分隔；默认成片里还有要翻的块") var blocks: String?
     @Option(help: "每段约多少句") var size = 60
+    @Option(help: "翻完之后滚窗扫描几轮（0 = 不扫，直接审校）") var passes = 2
+    @Option(help: "每轮几个扫描员同时领窗口") var scanners = 2
     func run() throws {
         let lib = common.library
         let s = try lib.load(id)
@@ -723,7 +903,7 @@ struct SubsPlan: ParsableCommand {
         let segs = (want == nil ? cut.enabled : cut.segments).filter { (want?.contains($0.id) ?? true) && seen.insert($0.id).inserted }
         if let want, let bad = want.subtracting(segs.map(\.id)).first { throw ValidationError("割点表里没有 \(bad)") }
         let docs = try segs.map { ($0, try subsDoc(s, $0)) }
-        let plan = Translation.plan(stream: s, blocks: docs, size: size, cli: clipkitPath(lib), root: lib.root.path)
+        let plan = Translation.plan(stream: s, blocks: docs, size: size, cli: clipkitPath(lib), root: lib.root.path, passes: passes, scanners: scanners)
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
         print(String(decoding: try enc.encode(plan), as: UTF8.self))
     }
@@ -959,3 +1139,44 @@ struct ScanCommand: ParsableCommand {
 }
 
 extension ResolveBridge.SubtitleMode: ExpressibleByArgument {}
+
+struct AlmaCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "alma", abstract: """
+        按标准流程（SOP）在 Alma 里开翻译线程：提示词来自 .claude/skills/clip-translate/prompts/*.md 模板。        默认开一个统筹线程（开翻译工人 → 多轮滚窗扫描 → 审校 → 汇报）；--role 开单个工人。--print 只打印提示词
+        """)
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Option(help: "只做这些块，逗号分隔；默认成片里所有块") var blocks: String?
+    @Option(help: "coordinator（统筹，完整流程）/ rescan（再扫一轮）/ translate / scan") var role = "coordinator"
+    @Option(help: "扫描的轮次（scan 用；rescan 默认是已扫的下一轮）") var pass: Int?
+    @Option(help: "线程名（工人用，也是 --agent 名字）") var name: String?
+    @Option(help: "扫几轮") var passes = 2
+    @Option(help: "每轮几个扫描工人") var scanners = 2
+    @Option(help: "几个翻译工人") var workers = 3
+    @Flag(help: "只打印标题和提示词，不开线程") var print = false
+    func run() throws {
+        let lib = common.library
+        let s = try lib.load(id)
+        guard let cut = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+        guard let r = AgentSOP.Role(rawValue: role) else {
+            throw ValidationError("--role 只能是 " + AgentSOP.Role.allCases.map(\.rawValue).joined(separator: " / "))
+        }
+        let want = blocks.map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+        if let want, let bad = want.first(where: { b in !cut.enabled.contains { $0.id == b } }) { throw ValidationError("成片里没有 \(bad) 块") }
+        var p = AgentSOP.params(stream: s, cut: cut, blocks: want, clipkit: clipkitPath(lib), root: lib.root.path)
+        p.passes = passes; p.scanners = scanners; p.workers = workers
+        if let pass { p.pass = pass } else if r == .scan { p.pass = max(1, p.pass - 1) }
+        p.name = name ?? (r == .translate ? "\(id) 翻译" : r == .scan ? "\(id) 扫描 \(p.pass)" : "")
+        if print {
+            let (title, prompt) = try AgentSOP.render(r, p)
+            Swift.print("# \(title)\n\n\(prompt)")
+            return
+        }
+        do {
+            let (thread, title) = try AgentSOP.spawn(r, p)
+            if common.json { return try emit(["thread": thread, "title": title]) }
+            Swift.print(thread)
+            Swift.print("开了「\(title)」：alma thread wait \(thread) --timeout 2h")
+        } catch let e as AgentSOP.Failure { throw ValidationError(e.description) }
+    }
+}
