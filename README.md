@@ -162,6 +162,24 @@ clipkit add <ID>                               # 看中了转成正式侦察：�
 - 断句参数：`--max-chars 32`（全角字符算 2）、`--max-dur 5`（秒）、`--max-gap 0.6`（秒）。
 - 第一次运行会下载模型（1.7B 约 4 GB，对齐模型约 1 GB），之后有缓存。
 
+## ⑤½ 翻译（agent，可以在 Alma 里跑）
+
+字幕翻译交给 agent，人在 app 里审「待审」。规范和流程都在 `.claude/skills/clip-translate/SKILL.md`（Claude Code 在这个仓库里自动读；Alma 通过 `~/.agents/skills/clip-translate` 软链读同一份，改一处两边都变）。
+
+```bash
+K=ClipKit/.build/release/clipkit
+$K subs status [<ID>]                     # 每块：句数 · 要翻 · 待审 · 定稿（默认只列成片里的块，--all 全列）
+$K subs pack <ID> <块>                    # 翻译包：下一段还有空句的（约 60 句，在长停顿处断开）
+$K subs pack <ID> <块> --from 41 --to 80  # 指定范围；--chat 0 不带弹幕；--chunks 只列分段
+$K subs set <ID> <块> < zh.tsv            # 写回草稿；输出末尾「自查」列出句尾句号、标点叠在一起、超过 24 字、没照术语表的句子
+$K subs plan <ID> [--blocks A,D] | alma plan set --file -   # 拆成 Alma 任务计划：每块每段一个翻译项 + 一个审校项
+```
+
+- **翻译包**一次给全：块标题 / 备注 / 标记、`glossary.md`、前文 6 句（已译的，保持连贯）、要翻的句子（编号 · 时刻 · 日语 · 现有中文 · 状态：空 / 草稿 / 定稿）、后文 3 句、同时段弹幕（去重计数，多了均匀抽样，刷屏的梗优先）、写回命令。agent 不用再一条条跑 `window`。
+- **术语表** `glossary.md`：一行「日语 → 中文（说明）」，日语几种写法用 ／ 分隔，可接受的中文用 、分隔。翻译包整份带上，自查按它核对。agent 遇到新的固定译法会加在末尾，审稿时看一眼。
+- **Alma**（alma.now）：项目「ClipKit」指向这个目录（`alma project list`）；默认模型走本机 magpie 网关（`magpie:group/ds-free`，DeepSeek）。在 Alma 里说「翻译 8EqvMGx7kWI 的 D 块」就会用这个技能。命令行开一个线程：`alma thread spawn --project <项目ID> "翻译 D" "用 clip-translate 技能……"`，`alma thread wait <线程ID>` 等它做完。
+- 11-28 实测（8EqvMGx7kWI D，39 句，DeepSeek）：8 秒写完 37 句草稿（2 句单字语气留空），自己列了拿不准的 4 句（ASR 糊掉的、「トル」），往术语表加了 3 条。但 17 句句尾带句号、一句和自己加的术语表冲突——加了自查之后让它再过一遍，第二轮干净。弱一点的模型读规范容易忘，靠写回时的自查兜住。
+
 ## Cookie（YouTube 要求「Sign in to confirm you're not a bot」时）
 
 1. 在 Chrome **无痕窗口**登录 YouTube，打开 `https://www.youtube.com/robots.txt`。

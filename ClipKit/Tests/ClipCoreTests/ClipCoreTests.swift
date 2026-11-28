@@ -685,3 +685,70 @@ import Testing
     #expect(Sidecar.classify("ERROR: Sign in to confirm you’re not a bot", browser: nil).map { "\($0)" } == "\(Sidecar.Failure.botCheck)")
     #expect(Sidecar.classify("ERROR: Requested format is not available", browser: nil) == nil)
 }
+
+@Suite struct TranslationTests {
+    /// 130 句，第 70 句后停 20 秒；第 2 句是人定稿的、第 3 句是 agent 草稿；10 秒处刷了 3 次「かわいい」
+    func fixture() throws -> (StreamData, CutSegment, SubtitleDoc, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tr-\(UUID().uuidString)")
+        let src = dir.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try #"{"id":"TR","title":"测试场","duration":2000}"#.write(to: src.appendingPathComponent("src.info.json"), atomically: true, encoding: .utf8)
+        func msg(_ t: Double, _ text: String) -> String {
+            #"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"message":{"runs":[{"text":"\#(text)"}]},"authorExternalChannelId":"U1"}}}}],"videoOffsetTimeMsec":"\#(Int(t * 1000))"}}"#
+        }
+        try [msg(10, "かわいい"), msg(11, "かわいい"), msg(12, "かわいい"), msg(13, "草")].joined(separator: "\n")
+            .write(to: src.appendingPathComponent("src.live_chat.json"), atomically: true, encoding: .utf8)
+        try "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nx\n\n".write(to: src.appendingPathComponent("src.ja.vtt"), atomically: true, encoding: .utf8)
+        let s = try StreamData.load(dir: dir)
+        var t = 5.0
+        var cues: [SubCue] = []
+        for i in 1...130 {
+            cues.append(SubCue(start: t, end: t + 2, asr: "日本語\(i)"))
+            t += i == 70 ? 22 : 3
+        }
+        cues[1].zh = "人写的"
+        cues[2].zh = "机器写的"; cues[2].draft = true
+        let seg = CutSegment(id: "D", start: 0, end: t, title: "块标题", note: "想法备注 · 0:00:20 标记一")
+        return (s, seg, SubtitleDoc(streamID: "TR", blockID: "D", blockStart: 0, blockEnd: t, cues: cues), dir)
+    }
+
+    @Test func chunksBreakAtPauses() throws {
+        let (_, _, doc, dir) = try fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let parts = Translation.chunks(doc, size: 60)
+        #expect(parts.first == 1...70)              // 目标 60 附近（45–75）停顿最长的是 70 后面
+        #expect(parts.last?.upperBound == 130)
+        #expect(zip(parts, parts.dropFirst()).allSatisfy { $0.upperBound + 1 == $1.lowerBound })
+    }
+
+    @Test func packHasStatesChatAndWriteBack() throws {
+        let (s, seg, doc, dir) = try fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let p = Translation.pack(stream: s, seg: seg, doc: doc, from: 1, to: 5, glossary: "まほろ → 真秀", command: "/x/clipkit")
+        #expect(p.contains("2\t00:08\t日本語2\t人写的\t定稿"))
+        #expect(p.contains("3\t00:11\t日本語3\t机器写的\t草稿"))
+        #expect(p.contains("1\t00:05\t日本語1\t\t空"))
+        #expect(p.contains("かわいい ×3") && p.contains("草"))
+        #expect(p.contains("まほろ → 真秀"))
+        #expect(p.contains("标记：00:20 标记一") && p.contains("备注：想法备注"))
+        #expect(p.contains("## 写回（4 句要写）"))                   // 5 句里 1 句定稿
+        #expect(p.contains("/x/clipkit subs set TR D <<'EOF'"))
+        #expect(p.contains("6\t日本語6"))                             // 后文
+        let mid = Translation.pack(stream: s, seg: seg, doc: doc, from: 10, to: 12)
+        #expect(mid.contains("## 前文") && mid.contains("4\t日本語4") && !mid.contains("3\t日本語3\t"))  // 前 6 句
+    }
+
+    @Test func planSkipsFinishedChunks() throws {
+        let (s, seg, doc, dir) = try fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var done = doc
+        for i in 0..<70 { done.cues[i].zh = "好"; done.cues[i].draft = nil }
+        let plan = Translation.plan(stream: s, blocks: [(seg, done)], size: 60, cli: "/x/clipkit", root: "/r")
+        let task = try #require(plan.tasks.first)
+        #expect(task.blocks.map(\.id) == ["P1", "R"])            // 1–70 都定稿了，只剩 71–130
+        #expect(task.blocks[0].instructions.contains("--from 71 --to 130"))
+        #expect(task.blocks[1].type == "review" && task.blocks[1].deps == ["P1"])
+        for i in 70..<130 { done.cues[i].zh = "好" }
+        #expect(Translation.plan(stream: s, blocks: [(seg, done)], size: 60, cli: "k", root: "/r").tasks.isEmpty)
+    }
+}

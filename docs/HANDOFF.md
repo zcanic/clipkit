@@ -35,6 +35,10 @@ VTuber（ミリプロ，主要是鹿乃まほろ）直播切片翻译的工作�
   - 标记 = 胶片条黄旗（F 键加 / 去），备注只剩「…› 备注…」一个入口。
 - 工具栏：长度读数（原长 → 紧缩）、成片（本地素材直接拼起来播）、⌘E 送达芬奇、⇧⌘E 刷新达芬奇里的字幕、转写菜单、任务队列。
 
+### 翻译交给 agent（Alma / Claude Code）
+
+技能 `.claude/skills/clip-translate/SKILL.md`（Alma 经 `~/.agents/skills/clip-translate` 软链读同一份）。命令：`subs status` → `subs pack` → `subs set`（带自查）；多 agent 用 `subs plan | alma plan set --file -`。代码在 `ClipCore/Translation.swift`（进度、分段、翻译包、任务计划、术语表解析、自查）。术语表 `glossary.md` 在仓库根。Alma 项目「ClipKit」已建（id `mwzrzxqgs7fid5gm6cn`），默认模型 DeepSeek（magpie 网关）。
+
 ## 4. 怎么跑
 
 ```bash
@@ -99,6 +103,7 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 - 达芬奇里有测试项目「ClipKit 测试 1128」（一堆测试时间线，含压力测试留下的空字幕时间线），**没删**，等用户决定。1126 的测试项目已删。
 
 ## 7. 已验证 / 没验证
+- 翻译桥（11-28）：Alma 线程翻 8EqvMGx7kWI D 块 37 句草稿、按自查改到干净 ✅。**没验证**：`subs plan` 交给 `alma plan set` / `claim` / `submit` 的整条多 agent 流程（只测了生成的 JSON 结构）；长块（几百句）分多段时的连贯性。
 
 **已验证**
 - 送达芬奇（中日两条 Text+ 视频轨）：完整 / 紧缩两版字幕起止帧、轨道、标记全对，CJK 字形正常；`resolve still` 截图核对；`cut refresh` 逐句比对（改 / 加 / 删 / 割点改过跳过）。

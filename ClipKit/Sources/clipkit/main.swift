@@ -569,7 +569,7 @@ enum AppTitle {
 struct Subs: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "字幕：每个割点块一份 subs/<块>.json（ASR 原文 / 日语校对 / 中文）",
-        subcommands: [SubsShow.self, SubsSet.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
+        subcommands: [SubsShow.self, SubsSet.self, SubsStatus.self, SubsPack.self, SubsPlan.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
 }
 
 struct SubsShow: ParsableCommand {
@@ -628,6 +628,104 @@ struct SubsSet: ParsableCommand {
         print("\(dryRun ? "会写" : "写了") \(r.changed) 句 · 现在校对 \(p.proofread)/\(doc.cues.count) · 中文 \(p.translated)/\(doc.cues.count) · 待审草稿 \(doc.drafts)")
         if !r.kept.isEmpty { print("人写过 / 确认过，没覆盖（--overwrite 才改）：\(r.kept.map(String.init).joined(separator: " "))") }
         if !r.missing.isEmpty { print("编号超出范围（1–\(doc.cues.count)）：\(r.missing.map(String.init).joined(separator: " "))") }
+        if !ja {
+            let issues = Translation.lint(lines.map(\.n), doc: doc, glossary: glossary(common.library))
+            if !issues.isEmpty {
+                print("自查（改好了再 subs set 同样的编号覆盖草稿）：")
+                for i in issues { print("  - \(i)") }
+            }
+        }
+    }
+}
+
+/// 这台机器上 clipkit 的绝对路径（写进翻译包 / 任务计划，agent 从哪个目录跑都能用）
+func clipkitPath(_ lib: Library) -> String {
+    let built = lib.root.appendingPathComponent("ClipKit/.build/release/clipkit").path
+    if FileManager.default.isExecutableFile(atPath: built) { return built }
+    return URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+}
+
+/// 有字幕文件就读，没有就从台词生成初稿并保存（和 subs show 一样）
+func subsDoc(_ s: StreamData, _ seg: CutSegment) throws -> SubtitleDoc {
+    if let d = SubtitleDoc.load(s.dir, block: seg.id) { return d }
+    let d = SubtitleDoc.draft(stream: s, block: seg); try d.save(to: s.dir); return d
+}
+
+func glossary(_ lib: Library) -> String? {
+    try? String(contentsOf: lib.root.appendingPathComponent("glossary.md"), encoding: .utf8)
+}
+
+struct SubsStatus: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "status", abstract: "翻译进度：每块多少句、还要翻几句、待审草稿、已定稿。不给 ID 就列所有有割点表的场次")
+    @OptionGroup var common: Common
+    @Argument var id: String?
+    @Flag(help: "连没放进成片的块也列") var all = false
+    func run() throws {
+        let lib = common.library
+        let ids = id.map { [$0] } ?? ((try? FileManager.default.contentsOfDirectory(atPath: lib.streamsDir.path)) ?? [])
+            .filter { FileManager.default.fileExists(atPath: lib.streamsDir.appendingPathComponent("\($0)/cut.json").path) }.sorted()
+        var rows: [Translation.BlockStatus] = []
+        for i in ids {
+            let s = try lib.load(i)
+            guard let cut = Cut.load(from: s.dir) else { continue }
+            rows += Translation.status(stream: s, cut: cut).filter { all || $0.enabled }
+        }
+        if common.json { return try emit(rows) }
+        var last = ""
+        for r in rows {
+            if r.stream != last { print("== \(r.stream)"); last = r.stream }
+            let body = r.hasSubs ? "\(r.total) 句 · 要翻 \(r.todo) · 待审 \(r.drafts) · 定稿 \(r.done)" : "还没有字幕（subs pack / show 时生成初稿）"
+            print("  \(r.block)\(r.enabled ? "" : "（不在成片）")  \(r.title.prefix(30))  \(body)")
+        }
+    }
+}
+
+struct SubsPack: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "pack", abstract: "翻译包：一段字幕的要翻句子 + 前后文 + 同时段弹幕 + 术语表（glossary.md）+ 写回命令，一次给 agent 读完")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Option(help: "从第几句（1 起，和 subs set 同一套编号）") var from: Int?
+    @Option(help: "到第几句；不给就到这一段结束（按 --size 分段）") var to: Int?
+    @Option(help: "不给范围时每段约多少句") var size = 60
+    @Option(help: "最多放多少种弹幕（0 = 不放）") var chat = 80
+    @Flag(help: "列出这一块的分段（编号范围），不出包") var chunks = false
+    func run() throws {
+        let lib = common.library
+        let s = try lib.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }) else { throw ValidationError("割点表里没有 \(block)") }
+        let doc = try subsDoc(s, seg)
+        let parts = Translation.chunks(doc, size: size)
+        if chunks {
+            if common.json { return try emit(parts.map { [$0.lowerBound, $0.upperBound] }) }
+            for r in parts { print("\(r.lowerBound)-\(r.upperBound)") }
+            return
+        }
+        // 不给范围：从第一个还有空句 / 草稿的分段开始
+        let a = from ?? parts.first { r in r.contains { !doc.cues[$0 - 1].isTranslated || doc.cues[$0 - 1].isDraft } }?.lowerBound ?? 1
+        let b = to ?? parts.first { $0.contains(a) }?.upperBound ?? doc.cues.count
+        print(Translation.pack(stream: s, seg: seg, doc: doc, from: a, to: b, glossary: glossary(lib), chatLimit: chat, command: clipkitPath(lib)))
+    }
+}
+
+struct SubsPlan: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "plan", abstract: "把一场的翻译拆成 Alma 任务计划（JSON）：每块一个任务、每段一个翻译项、最后审校。接 `alma plan set --file -`")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Option(help: "只要这些块，逗号分隔；默认成片里还有要翻的块") var blocks: String?
+    @Option(help: "每段约多少句") var size = 60
+    func run() throws {
+        let lib = common.library
+        let s = try lib.load(id)
+        guard let cut = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+        let want = blocks.map { Set($0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }) }
+        var seen = Set<String>()
+        let segs = (want == nil ? cut.enabled : cut.segments).filter { (want?.contains($0.id) ?? true) && seen.insert($0.id).inserted }
+        if let want, let bad = want.subtracting(segs.map(\.id)).first { throw ValidationError("割点表里没有 \(bad)") }
+        let docs = try segs.map { ($0, try subsDoc(s, $0)) }
+        let plan = Translation.plan(stream: s, blocks: docs, size: size, cli: clipkitPath(lib), root: lib.root.path)
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        print(String(decoding: try enc.encode(plan), as: UTF8.self))
     }
 }
 
