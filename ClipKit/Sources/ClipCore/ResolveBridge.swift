@@ -180,12 +180,18 @@ public enum ResolveBridge {
         let tight = version == "tight"
         let x = tight ? r.tightFCPXML : r.fcpxml
         let base = x.deletingPathExtension()
-        let fps = MediaManifest.load(from: stream.dir).files.first?.fps ?? 60
+        let manifest = MediaManifest.load(from: stream.dir)
+        let fps = manifest.files.first?.fps ?? 60
         let clips = Timeline.clips(cut: cut, transcript: Speech.transcript(cut: cut, stream: stream), tighten: tight, fps: fps)
+        // 素材由几个文件拼成时，V1 上一个片段是几段（和 FCPXML 里一样拆）
+        let spans: [[Double]] = clips.flatMap { c -> [[Double]] in
+            guard let parts = manifest.pieces(c.srcStart, c.srcEnd, fps: fps) else { return [[c.offset, c.offset + c.duration]] }
+            return parts.map { [c.offset + $0.start - c.srcStart, c.offset + $0.end - c.srcStart] }
+        }
         let text = items(r, title: "", full: !tight, tight: tight, subs: .tracks).first?.textTracks ?? []
         return RefreshTarget(timeline: timeline, mode: mode, srt: base.appendingPathExtension("srt").path,
                              bothSRT: base.appendingPathExtension("both.srt").path, textTracks: text,
-                             expect: clips.map { [$0.offset, $0.offset + $0.duration] })
+                             expect: spans)
     }
 
     /// 要刷新哪几条：给了 `timeline` 就是它（版本按名字里有没有「紧缩」猜，或用 `version`）；

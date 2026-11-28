@@ -123,6 +123,35 @@ import Testing
         #expect(plan.ranges == [.init(start: 95, end: 205, ids: ["A", "B"]), .init(start: 995, end: 1035, ids: ["C"])])
     }
 
+    @Test func downloadOnlyWhatIsMissing() throws {
+        func file(_ n: String, _ a: Seconds, _ b: Seconds) -> MediaFile {
+            MediaFile(file: n, start: a, end: b, fps: 60, width: 1920, height: 1080, audioRate: 44100)
+        }
+        // A 原来下了 95–165；出点从 160 拉到 200 → 只补 164–205（和旧文件重叠 1 秒）
+        let m = MediaManifest(files: [file("a.mp4", 95, 165)])
+        let cut = Cut(streamID: "X", title: "t", segments: [CutSegment(id: "A", start: 100, end: 200, title: "")])
+        #expect(DownloadPlan.make(cut: cut, manifest: m, duration: 3000).ranges == [.init(start: 164, end: 205, ids: ["A"])])
+        // 两头都拉长：两段各补，中间已有的不合并进来重下
+        let both = Cut(streamID: "X", title: "t", segments: [CutSegment(id: "A", start: 60, end: 180, title: "")])
+        #expect(DownloadPlan.make(cut: both, manifest: m, duration: 3000).ranges == [.init(start: 55, end: 96, ids: ["A"]), .init(start: 164, end: 185, ids: ["A"])])
+        // 补完之后两个文件拼起来算齐了，不再下
+        let m2 = MediaManifest(files: [file("a.mp4", 95, 165), file("b.mp4", 164, 205)])
+        #expect(m2.covers(100, 200) && !m2.covers(100, 210))
+        #expect(m2.missing(90, 210) == [90...95, 205...210])
+        #expect(DownloadPlan.make(cut: cut, manifest: m2, duration: 3000).ranges.isEmpty)
+        // 拆段：接缝对齐到帧、落在第一个文件里
+        let p = try #require(m2.pieces(100, 200, fps: 60))
+        #expect(p.map(\.file.file) == ["a.mp4", "b.mp4"] && p[0].end == 165 && p[1].start == 165 && p[1].end == 200)
+        #expect(m2.pieces(100, 210) == nil)
+        // FCPXML：一个片段拆成两段，第二段接着第一段
+        let xml = ResolveExport.fcpxml(cut: cut, manifest: m2, videoDir: URL(fileURLWithPath: "/tmp/v"), title: "t")
+        let items = try XMLDocument(xmlString: xml).nodes(forXPath: "//spine/asset-clip") as! [XMLElement]
+        #expect(items.map { $0.attribute(forName: "offset")?.stringValue } == ["0s", "3900/60s"].map { $0 == "0s" ? "0/60s" : $0 })
+        #expect(items[1].attribute(forName: "start")?.stringValue == "60/60s")      // 165 − 164
+        #expect(items[1].attribute(forName: "duration")?.stringValue == "2100/60s") // 35 s
+        #expect(try XMLDocument(xmlString: xml).nodes(forXPath: "//marker").count == 1)   // 块标题只在第一段
+    }
+
     @Test func fcpxmlIsValidAndFrameAligned() throws {
         let cut = Cut(streamID: "X", title: "测试 & <片>", segments: [
             CutSegment(id: "A", start: 100.004, end: 110.5, title: "一"),

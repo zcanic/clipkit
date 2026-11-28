@@ -8,7 +8,8 @@ extension AppModel {
         guard let s = loaded else { return }
         playerError = nil
         let manifest = MediaManifest.load(from: s.data.dir)
-        if let f = manifest.covering(t, t + 1) {
+        // 几个文件都盖住这一刻时挑往后伸得最远的，播得久一点
+        if let f = manifest.files.filter({ $0.start <= t + 0.01 && $0.end >= t + 1 }).max(by: { $0.end < $1.end }) {
             let url = s.data.dir.appendingPathComponent("video/\(f.file)")
             startPlayer(url: url, at: t - f.start, origin: f.start)
             return

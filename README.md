@@ -233,6 +233,7 @@ ClipKit/.build/release/clipkit embed <ID>                   # 逐分钟嵌入 �
 ClipKit/.build/release/clipkit search <ID> "馬が落ちそう"     # 混合检索台词 + 弹幕
 ClipKit/.build/release/clipkit cut import <ID>              # 手写的 cut.md → cut.json（原文件另存为 cut.draft.md）
 ClipKit/.build/release/clipkit cut fetch <ID> --dry-run     # 看下载计划；去掉 --dry-run 就开始下载
+#   只下还没有的部分（11-28 起）：几个文件拼起来盖住一块就算齐；块拉长只补拉长的那段（和旧文件重叠 1 秒），不重下整块。导出 / 成片预览里跨文件的片段自动拆成几段接上
 ClipKit/.build/release/clipkit cut export <ID>              # → export/<ID>_cut(_tight).fcpxml / .srt / .markers.json
 ClipKit/.build/release/clipkit cut export <ID> --resolve    # 导出后直接送进达芬奇当前打开的项目（时间线 + 标记 + 字幕轨，约 5 秒）
 ClipKit/.build/release/clipkit subs <ID> <块> --all         # 某块字幕，带编号（没有就从台词生成初稿）

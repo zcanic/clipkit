@@ -30,7 +30,7 @@ public enum CutPreview {
 
     public static func build(cut: Cut, stream: StreamData, tight: Bool) async throws -> Built {
         let manifest = MediaManifest.load(from: stream.dir)
-        let missing = cut.enabled.filter { manifest.covering($0.start, $0.end) == nil }.map(\.id)
+        let missing = cut.enabled.filter { !manifest.covers($0.start, $0.end) }.map(\.id)
         guard missing.isEmpty else { throw Missing(ids: missing) }
         let fps = manifest.files.first?.fps ?? 60
         let clips = Timeline.clips(cut: cut, transcript: Speech.transcript(cut: cut, stream: stream), tighten: tight, fps: fps)
@@ -45,7 +45,8 @@ public enum CutPreview {
         func cm(_ s: Seconds) -> CMTime { CMTime(seconds: s, preferredTimescale: scale) }
 
         for c in clips {
-            guard let f = manifest.covering(c.srcStart, c.srcEnd) else { continue }
+          for p in manifest.pieces(c.srcStart, c.srcEnd, fps: fps) ?? [] {
+            let f = p.file
             if tracks[f.file] == nil {
                 let asset = AVURLAsset(url: stream.dir.appendingPathComponent("video").appendingPathComponent(f.file))
                 assets.append(asset)
@@ -54,9 +55,11 @@ public enum CutPreview {
                 tracks[f.file] = (v, a)
             }
             let (v, a) = tracks[f.file]!
-            let range = CMTimeRange(start: cm(c.srcStart - f.start), duration: cm(c.duration))
-            if let v { try vTrack?.insertTimeRange(range, of: v, at: cm(c.offset)) }
-            if let a { try aTrack?.insertTimeRange(range, of: a, at: cm(c.offset)) }
+            let range = CMTimeRange(start: cm(p.start - f.start), duration: cm(p.end - p.start))
+            let at = cm(c.offset + p.start - c.srcStart)
+            if let v { try vTrack?.insertTimeRange(range, of: v, at: at) }
+            if let a { try aTrack?.insertTimeRange(range, of: a, at: at) }
+          }
         }
         withExtendedLifetime(assets) {}
         return Built(composition: comp, clips: clips, cues: SubtitleDoc.timelineCues(clips: clips, cut: cut, stream: stream, lang: .zh))

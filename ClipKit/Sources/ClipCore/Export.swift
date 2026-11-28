@@ -173,7 +173,7 @@ public enum ResolveExport {
     /// `<ID>_cut_tight.fcpxml / .srt / .both.srt`（空档已切掉）
     public static func write(cut: Cut, stream: StreamData) throws -> Result {
         let manifest = MediaManifest.load(from: stream.dir)
-        let missing = cut.enabled.filter { manifest.covering($0.start, $0.end) == nil }.map(\.id)
+        let missing = cut.enabled.filter { !manifest.covers($0.start, $0.end) }.map(\.id)
         guard missing.isEmpty else { throw Missing(ids: missing) }
         let out = stream.dir.appendingPathComponent("export")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -232,7 +232,7 @@ public enum ResolveExport {
         var assetIDs: [String: String] = [:]
         var assets: [String] = []
         for c in clips {
-            guard let f = manifest.covering(c.srcStart, c.srcEnd), assetIDs[f.file] == nil else { continue }
+          for f in (manifest.pieces(c.srcStart, c.srcEnd, fps: fps) ?? []).map(\.file) where assetIDs[f.file] == nil {
             let id = "a\(assetIDs.count + 1)"
             assetIDs[f.file] = id
             let src = videoDir.appendingPathComponent(f.file).absoluteString
@@ -241,6 +241,7 @@ public enum ResolveExport {
                   <media-rep kind="original-media" src="\(esc(src))"/>
                 </asset>
             """)
+          }
         }
 
         let segs = Dictionary(cut.segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -262,25 +263,33 @@ public enum ResolveExport {
         }
         var items: [String] = []
         for (ci, c) in clips.enumerated() {
-            guard let f = manifest.covering(c.srcStart, c.srcEnd), let id = assetIDs[f.file], let seg = segs[c.segID] else { continue }
+            guard let seg = segs[c.segID], let parts = manifest.pieces(c.srcStart, c.srcEnd, fps: fps) else { continue }
             let name = esc("\(seg.id) \(seg.title)")
-            var marks: [String] = []
-            if c.first { marks.append("<marker start=\"\(t(c.srcStart - f.start))\" duration=\"1/\(fps)s\" value=\"\(name)\"/>") }
-            for (at, text) in noteMarks[ci] ?? [] {
-                marks.append("<marker start=\"\(t(at - f.start))\" duration=\"1/\(fps)s\" value=\"\(esc(text))\"/>")
-            }
+            // 标记都用整场时刻记，放进它落在的那一段（素材由几个文件拼成时一个片段会拆成几段）
+            var marks: [(at: Seconds, len: Seconds?, value: String)] = []
+            if c.first { marks.append((c.srcStart, nil, name)) }
+            for (at, text) in noteMarks[ci] ?? [] { marks.append((at, nil, esc(text))) }
             if !transcript.isEmpty {
                 for r in Tighten.removals(seg, transcript: transcript) where r.removes && r.whole.lowerBound >= c.srcStart && r.whole.lowerBound < c.srcEnd {
                     let len = r.whole.upperBound - r.whole.lowerBound
                     let label = r.kind == .manual ? "剪掉" : "空档"
-                    marks.append("<marker start=\"\(t(r.whole.lowerBound - f.start))\" duration=\"\(t(len))\" value=\"\(label) \(Int(len.rounded()))s\"/>")
+                    marks.append((r.whole.lowerBound, len, "\(label) \(Int(len.rounded()))s"))
                 }
             }
-            items.append("""
-                    <asset-clip ref="\(id)" name="\(name)" offset="\(t(c.offset))" start="\(t(c.srcStart - f.start))" duration="\(t(c.duration))" format="r1" tcFormat="NDF">
-                      \(marks.joined(separator: "\n                      "))
-                    </asset-clip>
-            """)
+            for (pi, p) in parts.enumerated() {
+                guard let id = assetIDs[p.file.file] else { continue }
+                let f = p.file
+                let isLast = pi == parts.count - 1
+                let mine = marks.filter { $0.at >= p.start && ($0.at < p.end || (isLast && $0.at <= p.end)) }
+                let xmlMarks = mine.map { m in
+                    "<marker start=\"\(t(m.at - f.start))\" duration=\"\(m.len.map(t) ?? "1/\(fps)s")\" value=\"\(m.value)\"/>"
+                }
+                items.append("""
+                        <asset-clip ref="\(id)" name="\(name)" offset="\(t(c.offset + p.start - c.srcStart))" start="\(t(p.start - f.start))" duration="\(t(p.end - p.start))" format="r1" tcFormat="NDF">
+                          \(xmlMarks.joined(separator: "\n                      "))
+                        </asset-clip>
+                """)
+            }
         }
         let total = clips.last.map { $0.offset + $0.duration } ?? 0
 
