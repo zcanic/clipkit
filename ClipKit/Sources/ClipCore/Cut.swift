@@ -12,12 +12,29 @@ public struct CutSegment: Codable, Sendable, Equatable, Identifiable {
     public var cuts: [Span]?
     /// 要留着的自动空档（和它重叠的空档不切）：没台词但画面好看的地方
     public var kept: [Span]?
+    /// 这一块自动切空档的参数；nil = 默认（≥4 秒算空档，两头各留 0.5 秒）
+    public var tighten: Tightening?
+
+    public var tightening: Tightening { tighten ?? .standard }
 
     public init(id: String, start: Seconds, end: Seconds, title: String, note: String = "", enabled: Bool = true) {
         self.id = id; self.start = start; self.end = end; self.title = title; self.note = note; self.enabled = enabled
     }
 
     public var duration: Seconds { max(0, end - start) }
+}
+
+/// 自动切空档的参数：块里连续 `minGap` 秒没有台词就算空档，切的时候两头各留 `pad` 秒（块首、块尾的空档整段切）
+public struct Tightening: Codable, Sendable, Equatable {
+    public var minGap: Seconds
+    public var pad: Seconds
+    public init(minGap: Seconds = 4, pad: Seconds = 0.5) { self.minGap = minGap; self.pad = pad }
+    public static let standard = Tightening()
+    /// 合理范围：空档 1–30 秒；留的余量 0–2 秒，且不超过空档的一半
+    public func clamped() -> Tightening {
+        let g = min(30, max(1, (minGap * 10).rounded() / 10))
+        return Tightening(minGap: g, pad: min(g / 2, min(2, max(0, (pad * 20).rounded() / 20))))
+    }
 }
 
 /// 一段时间（整场时间，秒）

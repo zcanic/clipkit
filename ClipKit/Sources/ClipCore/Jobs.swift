@@ -100,6 +100,11 @@ extension Sidecar {
             }
 
         case .asrFull(let id):
+            // 已经转过一部分（或本地有素材）：整场也只补缺口，不再下整场音频
+            if let s = try? library.load(id), !s.asrCoverage.isEmpty || !MediaManifest.load(from: s.dir).files.isEmpty {
+                try transcribeGaps(id: id, from: 0, to: s.duration, handle: handle, onProgress: onProgress)
+                return
+            }
             let dir = library.streamsDir.appendingPathComponent(id)
             var args = [scripts.appendingPathComponent("asr_full.py").path, dir.path, "--json-progress"]
             if let browser { args += ["--cookies-from-browser", browser] }
@@ -146,35 +151,63 @@ extension Sidecar {
             }
 
         case .asrRange(let id, let from, let to):
-            let dir = library.streamsDir.appendingPathComponent(id)
-            let audio = dir.appendingPathComponent("audio")
-            try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
-            let start = Int(from)
+            try transcribeGaps(id: id, from: from, to: to, handle: handle, onProgress: onProgress)
+        }
+    }
+
+    /// 只转写 [from, to] 里还没有 ASR 的段：已转过的跳过；本地有视频 / 整场音频的段直接用 ffmpeg 切出来（不花流量），
+    /// 其余的才从 YouTube 分段下载那一小段音频。每段转完记下段尾（asr/seg_<秒>.span），下次不会把段尾的静音当成缺口。
+    func transcribeGaps(id: String, from: Seconds, to: Seconds, handle: JobHandle,
+                        onProgress: @escaping @Sendable (JobProgress) -> Void) throws {
+        let s = try library.load(id)
+        let dir = s.dir
+        let pieces = ASRPlan.make(stream: s, from: from, to: to)
+        if pieces.isEmpty {
+            onProgress(JobProgress(stage: "这段已经转写过了", fraction: 1, detail: ""))
+            return
+        }
+        let audio = dir.appendingPathComponent("audio"), asrDir = dir.appendingPathComponent("asr")
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let total = pieces.reduce(0) { $0 + $1.range.upperBound - $1.range.lowerBound }
+        for (k, piece) in pieces.enumerated() {
+            let tag = pieces.count > 1 ? "（\(k + 1)/\(pieces.count) 段，共 \(TimeFormat.hms(total))）" : ""
+            let start = Int(piece.range.lowerBound), end = Int(piece.range.upperBound)
             let seg = audio.appendingPathComponent(String(format: "seg_%05d.m4a", start))
             if !FileManager.default.fileExists(atPath: seg.path) {
-                onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: ""))
-                try retryingNetwork(handle: handle, onRetry: { k, why in
-                    onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: "网络断了，第 \(k) 次重试：\(why)"))
-                }) {
-                    try? FileManager.default.removeItem(at: seg)
-                    try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
-                        "-f", "ba[ext=m4a]/ba",
-                        "--download-sections", "*\(start)-\(Int(to.rounded(.up)))",
-                        "-o", seg.path, "https://www.youtube.com/watch?v=\(id)",
-                    ], handle: handle) { line in
-                        onProgress(JobProgress(stage: "下载音频", fraction: nil, detail: Self.shorten(line)))
+                if let local = piece.local {
+                    onProgress(JobProgress(stage: "从本地素材切音频\(tag)", fraction: nil, detail: local.lastPathComponent))
+                    try runChecked(ffmpeg, ["-y", "-v", "error", "-ss", String(Double(start) - piece.offset), "-to", String(Double(end) - piece.offset),
+                                            "-i", local.path, "-vn", "-c:a", "aac", "-b:a", "128k", seg.path], handle: handle) { _ in }
+                } else {
+                    onProgress(JobProgress(stage: "下载音频\(tag)", fraction: nil, detail: "\(TimeFormat.hms(Double(start)))–\(TimeFormat.hms(Double(end)))"))
+                    try retryingNetwork(handle: handle, onRetry: { n, why in
+                        onProgress(JobProgress(stage: "下载音频\(tag)", fraction: nil, detail: "网络断了，第 \(n) 次重试：\(why)"))
+                    }) {
+                        try? FileManager.default.removeItem(at: seg)
+                        try runChecked(ytdlp, ytdlpBase() + Self.sectionArgs + [
+                            "-f", "ba[ext=m4a]/ba",
+                            "--download-sections", "*\(start)-\(end)",
+                            "-o", seg.path, "https://www.youtube.com/watch?v=\(id)",
+                        ], handle: handle) { line in
+                            onProgress(JobProgress(stage: "下载音频\(tag)", fraction: nil, detail: Self.shorten(line)))
+                        }
                     }
                 }
             }
             var args = [scripts.appendingPathComponent("transcribe.py").path, seg.path,
-                        "-o", dir.appendingPathComponent("asr").path, "--json-progress"]
+                        "-o", asrDir.path, "--json-progress"]
             let ctx = dir.appendingPathComponent("context.txt")
             if FileManager.default.fileExists(atPath: ctx.path) { args += ["--context", ctx.path] }
             try runChecked(python, args, handle: handle) { line in
-                if let p = FullASRTracker.single(line) { onProgress(p) }
+                if var p = FullASRTracker.single(line) { p.stage += tag; onProgress(p) }
             }
-            try runChecked(python, [scripts.appendingPathComponent("merge_view.py").path, dir.path], handle: handle) { _ in }
+            try? "\(end)\n".write(to: asrDir.appendingPathComponent(String(format: "seg_%05d.span", start)), atomically: true, encoding: .utf8)
         }
+        try runChecked(python, [scripts.appendingPathComponent("merge_view.py").path, dir.path], handle: handle) { _ in }
+    }
+
+    var ffmpeg: URL {
+        URL(fileURLWithPath: ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/ffmpeg")
     }
 
     /// 跑子进程；非 0 退出时把最后几行输出拼进错误里。

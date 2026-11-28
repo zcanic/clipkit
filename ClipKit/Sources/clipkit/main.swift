@@ -192,9 +192,26 @@ struct ASR: ParsableCommand {
     @Option(help: "起点，如 2:12:00") var from: String?
     @Option(help: "终点，如 2:23:00") var to: String?
 
+    @Flag(help: "只列出要转写的段（已转过的跳过）和每段从哪来：本地切 / 下载，不转") var plan = false
+
     struct Line: Encodable { let stage: String, fraction: Double?, detail: String }
 
     func run() throws {
+        if plan {
+            let s = try common.library.load(id)
+            let a = try from.map(seconds) ?? 0, b = try to.map(seconds) ?? s.duration
+            let pieces = ASRPlan.make(stream: s, from: a, to: b)
+            if pieces.isEmpty { print("\(TimeFormat.hms(a))–\(TimeFormat.hms(b)) 都转写过了"); return }
+            var dl: Seconds = 0
+            for p in pieces {
+                let d = p.range.upperBound - p.range.lowerBound
+                if p.local == nil { dl += d }
+                print("\(TimeFormat.hms(p.range.lowerBound))–\(TimeFormat.hms(p.range.upperBound))  \(TimeFormat.hms(d))  "
+                      + (p.local.map { "本地切：\($0.lastPathComponent)" } ?? "下载"))
+            }
+            print("共 \(pieces.count) 段；要下载的音频 \(TimeFormat.hms(dl))（约 \(String(format: "%.1f", dl * 128 / 8 / 1024)) MB）")
+            return
+        }
         let job: JobKind
         switch (from, to) {
         case let (a?, b?): job = .asrRange(id: id, from: try seconds(a), to: try seconds(b))
@@ -270,7 +287,7 @@ struct Search: ParsableCommand {
 struct CutCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "cut", abstract: "割点表：导入、查看、增删、下载素材、导出达芬奇时间线",
-        subcommands: [Show.self, Import.self, AddSeg.self, SetSeg.self, Toggle.self, Fetch.self, Export.self, Refresh.self], defaultSubcommand: Show.self)
+        subcommands: [Show.self, Import.self, AddSeg.self, SetSeg.self, Gaps.self, Toggle.self, Fetch.self, Export.self, Refresh.self], defaultSubcommand: Show.self)
 
     static func load(_ common: Common, _ id: String) throws -> (StreamData, Cut) {
         let s = try common.library.load(id)
@@ -286,10 +303,11 @@ struct CutCommand: ParsableCommand {
             if common.json { return try emit(cut) }
             print(cut.markdown())
             let est = Speech.estimate(cut, stream: s)
-            print("紧缩空档（>4 秒的停顿只留 1 秒）后约 \(TimeFormat.hms(est))")
+            print("紧缩空档后约 \(TimeFormat.hms(est))（每块的阈值见 cut gaps）")
             for seg in cut.enabled {
                 let g = Tighten.gaps(in: seg, transcript: Speech.cues(for: seg, stream: s))
-                print("  \(seg.id) \(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(Speech.estimate(seg, stream: s)))  空档 \(g.count) 处")
+                let t = seg.tightening
+                print("  \(seg.id) \(TimeFormat.hms(seg.duration)) → \(TimeFormat.hms(Speech.estimate(seg, stream: s)))  空档 \(g.count) 处（≥\(fmt(t.minGap)) 秒，留 \(fmt(t.pad))）")
             }
         }
     }
@@ -358,6 +376,45 @@ struct CutCommand: ParsableCommand {
                 print("\(seg)：\(TimeFormat.hms(old.start))–\(TimeFormat.hms(old.end)) → \(TimeFormat.hms(g.start))–\(TimeFormat.hms(g.end))（素材不够的话 cut fetch 补）")
             }
             print("\(seg) 已更新，成片 \(TimeFormat.hms(cut.total))")
+        }
+    }
+
+    struct Gaps: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: """
+            自动切空档的阈值：不带选项列出每块的设置和紧缩后长度；带 --min-gap / --pad 改（不写块名就改所有块），--reset 回到默认（≥4 秒算空档，两头各留 0.5 秒）。            改完 app、预览、导出马上照新的算；已经送进达芬奇的时间线要重送（cut refresh 只换字幕）
+            """)
+        @OptionGroup var common: Common
+        @Argument var id: String
+        @Argument(help: "哪几块；不写就是所有块") var segs: [String] = []
+        @Option(help: "连续多少秒没台词算空档（1–30）") var minGap: Double?
+        @Option(help: "切的时候两头各留多少秒（0–2）") var pad: Double?
+        @Flag(help: "回到默认") var reset = false
+        func run() throws {
+            var (s, cut) = try CutCommand.load(common, id)
+            if let bad = segs.first(where: { g in !cut.segments.contains { $0.id == g } }) { throw ValidationError("割点表里没有 \(bad)") }
+            let pick = { (g: CutSegment) in segs.isEmpty || segs.contains(g.id) }
+            if reset || minGap != nil || pad != nil {
+                for i in cut.segments.indices where pick(cut.segments[i]) {
+                    if reset { cut.segments[i].tighten = nil; continue }
+                    var t = cut.segments[i].tightening
+                    if let minGap { t.minGap = minGap }
+                    if let pad { t.pad = pad }
+                    t = t.clamped()
+                    cut.segments[i].tighten = t == .standard ? nil : t
+                }
+                try cut.save(to: s.dir)
+            }
+            struct Row: Encodable { let block: String, minGap: Double, pad: Double, custom: Bool, gaps: Int, duration: Double, estimate: Double }
+            let rows = cut.segments.filter(pick).map { g in
+                Row(block: g.id, minGap: g.tightening.minGap, pad: g.tightening.pad, custom: g.tighten != nil,
+                    gaps: Tighten.removals(g, transcript: Speech.cues(for: g, stream: s)).filter { $0.kind == .gap }.count,
+                    duration: g.duration, estimate: Speech.estimate(g, stream: s))
+            }
+            if common.json { return try emit(rows) }
+            for r in rows {
+                print("\(r.block)  空档 ≥\(fmt(r.minGap)) 秒 两头留 \(fmt(r.pad)) 秒\(r.custom ? "" : "（默认）")  切 \(r.gaps) 处  \(TimeFormat.hms(r.duration)) → \(TimeFormat.hms(r.estimate))")
+            }
+            print("成片紧缩后约 \(TimeFormat.hms(Speech.estimate(cut, stream: s)))")
         }
     }
 
@@ -1179,4 +1236,9 @@ struct AlmaCommand: ParsableCommand {
             Swift.print("开了「\(title)」：alma thread wait \(thread) --timeout 2h")
         } catch let e as AgentSOP.Failure { throw ValidationError(e.description) }
     }
+}
+
+/// 秒数：整数不带小数点，其余最多两位（4、0.5、2.25）
+func fmt(_ x: Double) -> String {
+    x == x.rounded() ? String(Int(x)) : String(format: "%g", (x * 100).rounded() / 100)
 }

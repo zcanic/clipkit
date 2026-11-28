@@ -840,3 +840,40 @@ import Testing
         #expect(all.contains("/k alma X1 --role translate"))
     }
 }
+
+@Suite struct ASRPlanTests {
+    @Test func onlyUntranscribedGaps() {
+        let covered: [ClosedRange<Seconds>] = [100...400, 380...600, 900...1000]
+        #expect(ASRPlan.gaps(covered: covered, from: 0, to: 1200) == [0...100, 600...900, 1000...1200])
+        #expect(ASRPlan.gaps(covered: covered, from: 150, to: 550).isEmpty)
+        // 两段之间 3 秒的缝不转
+        #expect(ASRPlan.gaps(covered: [0...100, 103...200], from: 0, to: 200).isEmpty)
+        // 太长的切开
+        let long = ASRPlan.gaps(covered: [], from: 0, to: 4000, maxLength: 1800)
+        #expect(long.count == 3 && long.first?.lowerBound == 0 && long.last?.upperBound == 4000)
+    }
+
+    @Test func splitAtLocalFiles() {
+        #expect(ASRPlan.split([0...100], at: [40, 70, 99.5, 300]) == [0...40, 40...70, 70...100])
+        #expect(ASRPlan.split([0...100], at: []) == [0...100])
+    }
+}
+
+@Suite struct TighteningTests {
+    @Test func perBlockThreshold() throws {
+        // 台词 0–2、5–7、20–22：默认（≥4 秒）只有 7–20 一个空档；阈值调到 2.5 秒，2–5 也算
+        let cues = [Cue(start: 100, end: 102, text: "a"), Cue(start: 105, end: 107, text: "b"), Cue(start: 120, end: 122, text: "c")]
+        var seg = CutSegment(id: "A", start: 100, end: 122, title: "")
+        #expect(Tighten.gaps(in: seg, transcript: cues) == [107...120])
+        #expect(Tighten.removals(seg, transcript: cues).map(\.range) == [107.5...119.5])
+        seg.tighten = Tightening(minGap: 2.5, pad: 0.2)
+        #expect(Tighten.gaps(in: seg, transcript: cues) == [102...105, 107...120])
+        let r = Tighten.removals(seg, transcript: cues).map(\.range)
+        #expect(abs(r[1].lowerBound - 107.2) < 1e-9 && abs(r[1].upperBound - 119.8) < 1e-9)
+        #expect(Tighten.estimate(seg, transcript: cues) < Tighten.estimate(CutSegment(id: "A", start: 100, end: 122, title: ""), transcript: cues))
+        // 默认不写进 cut.json
+        let json = String(decoding: try JSONEncoder().encode(CutSegment(id: "A", start: 0, end: 1, title: "")), as: UTF8.self)
+        #expect(!json.contains("tighten"))
+        #expect(Tightening(minGap: 0.3, pad: 5).clamped() == Tightening(minGap: 1, pad: 0.5))
+    }
+}

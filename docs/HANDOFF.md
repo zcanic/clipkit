@@ -142,3 +142,5 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 5. P6：MCP 服务 + 内嵌 agent 面板。
 
 - 剪辑页（11-28）：换块画面不闪：同一个文件只 seek 不重建播放器；换文件用常驻的 `PlayerHost`（两层 AVPlayerLayer，新层 `isReadyForDisplay` 后才拿掉旧层，关掉隐式动画，不淡入）。「跳过剪掉的」两态同图标同字数固定高，条不再变高；安静按钮按下 0.95 弹簧缩放。只用快照看过版面 ✅；**没验证**：真机换块（本地视频跨文件）是否完全不闪、✦ 菜单在 app 里实际开 Alma 线程（命令行 `clipkit alma --print` 和单测过了）。
+- 转写只补缺口（11-28）：`ASRPlan.gaps/split/make`（Media.swift）算还没 ASR 的段、按本地素材文件头尾切开；`Sidecar.transcribeGaps` 本地有就 ffmpeg 切、没有才分段下载；`asr/seg_<秒>.span` 记段尾（`loadASR` 读）。单测 + `asr --plan` 在 McUk / 8Eqv 上看过计划、ffmpeg 切 13 秒验过 ✅；**没验证**：app 里真跑一次「本地切 → 转写 → 合并」整条链。
+- 空档阈值（11-28）：`CutSegment.tighten`（`Tightening{minGap,pad}`，nil = 4 / 0.5）；`Tighten.gaps/removals/keep` 参数不给就读 `seg.tightening`，所有调用点自动跟着。CLI `cut gaps`，app 块头「剪 N 处」弹出调节。单测 + 快照看过块头 ✅；**没验证**：app 里实际拖阈值时斜纹 / 长度即时刷新的手感，改阈值后送达芬奇。

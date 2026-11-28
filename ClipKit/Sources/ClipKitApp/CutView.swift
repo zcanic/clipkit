@@ -211,7 +211,7 @@ struct CutLength: View {
         }
         // 剪一刀、拖一下入出点，数字逐位滚到新值（不是硬跳），一眼看出变长还是变短
         .animation(.snappy(duration: 0.28), value: shown)
-        .help(estimate == nil ? "成片长度 · 目标 11–24 分钟" : "原长 → 紧缩 >4 秒空档后的估算 · 目标 11–24 分钟")
+        .help(estimate == nil ? "成片长度 · 目标 11–24 分钟" : "原长 → 紧缩空档后的估算（阈值在块头「剪 N 处」里调）· 目标 11–24 分钟")
     }
 }
 

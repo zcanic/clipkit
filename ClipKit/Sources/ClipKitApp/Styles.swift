@@ -87,16 +87,23 @@ struct TimeStepper: View {
     /// 单步（秒）：字幕用 0.05，块用 1
     let step: Seconds
     var millis = false
+    /// 读数的写法（默认 时:分:秒）
+    var format: ((Seconds) -> String)? = nil
     let nudge: (Seconds) -> Void
     @State private var dragged: CGFloat = 0
     @State private var hover = false
+
+    private var reading: String {
+        if let format { return format(value) }
+        return millis ? TimeFormat.hms(value) + String(format: ".%03d", Int((value.truncatingRemainder(dividingBy: 1)) * 1000)) : TimeFormat.hms(value)
+    }
     /// 鼠标在整个控件上：这时才露出 ‹ ›（位置一直留着，出现时不挤动别的东西）
     @State private var near = false
 
     var body: some View {
         HStack(spacing: 2) {
             Text(label).font(.caption).foregroundStyle(.secondary).padding(.trailing, 4)
-            Text(millis ? TimeFormat.hms(value) + String(format: ".%03d", Int((value.truncatingRemainder(dividingBy: 1)) * 1000)) : TimeFormat.hms(value))
+            Text(reading)
                 .font(.callout.monospacedDigit())
                 .padding(.horizontal, 6).padding(.vertical, 3)
                 // 读数，不像输入框：悬停才有底色（光标变成左右箭头，提示能拖）

@@ -3,8 +3,9 @@ import Foundation
 /// 长块内的「紧缩」辅助：找空档、估算紧缩后的长度、把备注里的时刻变成标记。
 /// 割点表只切大块，块内的停顿和赶路在达芬奇里紧缩——这里给出线索。
 public enum Tighten {
-    /// 块内超过 `minGap` 秒没有台词的区间（含块首、块尾）
-    public static func gaps(in seg: CutSegment, transcript: [Cue], minGap: Seconds = 4) -> [ClosedRange<Seconds>] {
+    /// 块内超过 `minGap` 秒没有台词的区间（含块首、块尾）；不给 `minGap` 用这一块的设置（`seg.tightening`）
+    public static func gaps(in seg: CutSegment, transcript: [Cue], minGap: Seconds? = nil) -> [ClosedRange<Seconds>] {
+        let minGap = minGap ?? seg.tightening.minGap
         let cues = transcript.filter { $0.end > seg.start && $0.start < seg.end }.sorted { $0.start < $1.start }
         var out: [ClosedRange<Seconds>] = []
         var cursor = seg.start

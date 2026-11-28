@@ -90,8 +90,9 @@ extension Tighten {
         public var removes: Bool { kind != .keptGap }
     }
 
-    /// 块里所有空档和手动剪切，按时间排序（包括被「留着」的空档）
-    public static func removals(_ seg: CutSegment, transcript: [Cue], minGap: Seconds = 4, pad: Seconds = 0.5) -> [Removal] {
+    /// 块里所有空档和手动剪切，按时间排序（包括被「留着」的空档）。参数不给就用这一块的设置（`seg.tightening`）
+    public static func removals(_ seg: CutSegment, transcript: [Cue], minGap: Seconds? = nil, pad: Seconds? = nil) -> [Removal] {
+        let pad = pad ?? seg.tightening.pad
         var out: [Removal] = []
         let kept = seg.kept ?? []
         for g in gaps(in: seg, transcript: transcript, minGap: minGap) {
@@ -110,7 +111,7 @@ extension Tighten {
     }
 
     /// 紧缩后保留的区间：块减去所有要切的范围（空档两头各留 `pad` 秒；块首、块尾的空档整段切掉）
-    public static func keep(_ seg: CutSegment, transcript: [Cue], minGap: Seconds = 4, pad: Seconds = 0.5) -> [ClosedRange<Seconds>] {
+    public static func keep(_ seg: CutSegment, transcript: [Cue], minGap: Seconds? = nil, pad: Seconds? = nil) -> [ClosedRange<Seconds>] {
         var out: [ClosedRange<Seconds>] = []
         var cursor = seg.start
         for r in removals(seg, transcript: transcript, minGap: minGap, pad: pad) where r.removes {

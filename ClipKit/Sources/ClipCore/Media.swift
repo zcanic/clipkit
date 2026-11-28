@@ -138,3 +138,59 @@ public enum Probe {
                     audioRate: (a?["sample_rate"] as? String).flatMap(Int.init) ?? 48000)
     }
 }
+
+/// 转写计划：只转还没有 ASR 的时段（省流量、省时间）。
+public enum ASRPlan {
+    /// [a, b] 里 `covered` 没盖住的段。不往已转写的部分里多留余量：已转的段落尾（最后一句 + 2 秒）本来就是停顿，
+    /// 新段从那里接上不会把一句话切成两半；往里多留反而会让新文件把旧的完整句子顶掉。
+    /// 短于 `minLength` 的缝不转（多半是两段之间的静音）；长于 `maxLength` 的切成几段（一段太长识别慢、中断要重来）。
+    public static func gaps(covered: [ClosedRange<Seconds>], from a: Seconds, to b: Seconds,
+                            minLength: Seconds = 4, maxLength: Seconds = 1800) -> [ClosedRange<Seconds>] {
+        var out: [ClosedRange<Seconds>] = []
+        var t = a
+        for r in covered.sorted(by: { $0.lowerBound < $1.lowerBound }) where r.upperBound > t && r.lowerBound < b {
+            if r.lowerBound > t { out.append(t...r.lowerBound) }
+            t = max(t, r.upperBound)
+            if t >= b { break }
+        }
+        if t < b { out.append(t...b) }
+        return out.filter { $0.upperBound - $0.lowerBound >= minLength }.flatMap { g -> [ClosedRange<Seconds>] in
+            let n = Int(((g.upperBound - g.lowerBound) / maxLength).rounded(.up))
+            guard n > 1 else { return [g] }
+            let step = (g.upperBound - g.lowerBound) / Double(n)
+            return (0..<n).map { i in (g.lowerBound + Double(i) * step)...(i == n - 1 ? g.upperBound : g.lowerBound + Double(i + 1) * step) }
+        }
+    }
+
+    /// 在这些时刻（本地素材文件的头尾）把段切开：本地有的部分整段落在一个文件里、能直接切，没有的部分才下载。
+    /// 切出来短于 `minPiece` 的碎段并进前一段。
+    public static func split(_ gaps: [ClosedRange<Seconds>], at cuts: [Seconds], minPiece: Seconds = 2) -> [ClosedRange<Seconds>] {
+        gaps.flatMap { g -> [ClosedRange<Seconds>] in
+            var pts = [g.lowerBound] + cuts.filter { $0 > g.lowerBound + minPiece && $0 < g.upperBound - minPiece }.sorted() + [g.upperBound]
+            pts = pts.reduce(into: [Seconds]()) { acc, t in if let l = acc.last, t - l < minPiece, t != g.upperBound { return }; acc.append(t) }
+            return zip(pts, pts.dropFirst()).map { $0...$1 }
+        }
+    }
+
+    public struct Piece: Sendable {
+        public let range: ClosedRange<Seconds>
+        /// 本地能切出这段的文件（视频片段或整场音频）和它第 0 秒对应的整场时间；nil = 要从 YouTube 下载
+        public let local: URL?
+        public let offset: Seconds
+    }
+
+    /// 这场 [from, to] 要转写的段，以及每段从哪来
+    public static func make(stream s: StreamData, from: Seconds, to: Seconds) -> [Piece] {
+        let manifest = MediaManifest.load(from: s.dir)
+        let full = s.dir.appendingPathComponent("audio/full.m4a")
+        let hasFull = FileManager.default.fileExists(atPath: full.path)
+        return split(gaps(covered: s.asrCoverage, from: max(0, from), to: min(to, s.duration)),
+                     at: manifest.files.flatMap { [$0.start, $0.end] }).map { g in
+            let a = g.lowerBound.rounded(.down), b = g.upperBound.rounded(.up)
+            if let f = manifest.covering(a, b) {
+                return Piece(range: a...b, local: s.dir.appendingPathComponent("video/\(f.file)"), offset: f.start)
+            }
+            return Piece(range: a...b, local: hasFull ? full : nil, offset: 0)
+        }
+    }
+}

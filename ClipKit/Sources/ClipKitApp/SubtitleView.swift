@@ -399,6 +399,7 @@ struct BlockHeader: View {
     @Bindable var model: AppModel
     let seg: CutSegment
     @State private var editingNote = false
+    @State private var tuning = false
 
     var body: some View {
         let e = model.subs!
@@ -470,12 +471,51 @@ struct BlockHeader: View {
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     .contentTransition(.numericText(value: est))
                     .animation(.snappy(duration: 0.28), value: est)
-                Text("剪 \(rs.count) 处" + (manual > 0 ? "（手动 \(manual)）" : ""))
-                    .font(.caption).foregroundStyle(.tertiary)
+                Button { tuning = true } label: {
+                    Text("剪 \(rs.count) 处" + (manual > 0 ? "（手动 \(manual)）" : "") + " · 空档≥\(Self.num(seg.tightening.minGap))秒")
+                        .font(.caption).foregroundStyle(.tertiary)
+                        .contentTransition(.numericText())
+                }
+                .buttonStyle(QuietButtonStyle(compact: true))
+                .help("点开调自动切空档的阈值（连续几秒没台词算空档、两头留多少）")
+                .popover(isPresented: $tuning, arrowEdge: .bottom) { gapTuner }
             }
             .fixedSize()
-            .help("原长 → 紧缩后（>4 秒空档 + 手动剪掉的）。时间轴上斜纹就是要剪掉的地方")
+            .help("原长 → 紧缩后（≥\(Self.num(seg.tightening.minGap)) 秒的空档 + 手动剪掉的）。时间轴上斜纹就是要剪掉的地方")
         }
+    }
+
+    static func num(_ x: Double) -> String { x == x.rounded() ? String(Int(x)) : String(format: "%g", (x * 100).rounded() / 100) }
+
+    /// 自动切空档的阈值：改了时间轴斜纹、试看跳过、长度估算、预览、导出都马上照新的算
+    var gapTuner: some View {
+        let t = seg.tightening
+        func set(_ change: @escaping (inout Tightening) -> Void) {
+            model.updateSegment(seg.id) { g in
+                var v = g.tightening; change(&v); v = v.clamped()
+                g.tighten = v == .standard ? nil : v
+            }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("自动切空档 · \(seg.id) 块").font(.callout.weight(.medium))
+            VStack(alignment: .leading, spacing: 6) {
+                TimeStepper(label: "连续没台词", value: t.minGap, step: 0.5, format: { "\(Self.num($0)) 秒" }) { d in set { $0.minGap += d } }
+                TimeStepper(label: "两头各留", value: t.pad, step: 0.1, format: { "\(Self.num($0)) 秒" }) { d in set { $0.pad += d } }
+            }
+            Text("阈值越小剪得越碎、成片越紧；留得越多切口越自然。已经送进达芬奇的时间线要重送才会变。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("恢复默认（4 秒 / 0.5 秒）") { model.updateSegment(seg.id) { $0.tighten = nil } }
+                    .buttonStyle(.quietCompact).disabled(seg.tighten == nil)
+                Spacer(minLength: 0)
+                Button("用到所有块") {
+                    guard let ids = model.cut?.segments.map(\.id) else { return }
+                    for id in ids where id != seg.id { model.updateSegment(id) { $0.tighten = seg.tighten } }
+                }
+                .buttonStyle(.quietCompact)
+            }
+        }
+        .padding(12).frame(width: 300)
     }
 
     /// 备注里不带时刻的文字（带时刻的是标记，画在胶片条上的黄旗）。平时收起来，标题旁的图标 / 「…」里打开

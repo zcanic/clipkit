@@ -6,9 +6,11 @@ public struct Library: Sendable {
 
     public init(root: URL) { self.root = root }
 
-    /// 从当前目录往上找含 `streams/` 的文件夹；找不到就用 `CLIPKIT_ROOT`，再不行用 ~/clip。
+    /// 设了 `CLIPKIT_ROOT` 就用它（明说的优先：测试用的临时根目录不会因为在仓库里启动而写进真的 streams/）；
+    /// 否则从当前目录往上找含 `streams/` 的文件夹，再不行用 ~/clip。
     public static func locate(from start: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)) -> Library {
         let fm = FileManager.default
+        if let env = ProcessInfo.processInfo.environment["CLIPKIT_ROOT"], !env.isEmpty { return Library(root: URL(fileURLWithPath: env)) }
         var dir = start.standardizedFileURL
         while true {
             if fm.fileExists(atPath: dir.appendingPathComponent("streams").path) { return Library(root: dir) }
@@ -16,7 +18,6 @@ public struct Library: Sendable {
             if parent.path == dir.path { break }
             dir = parent
         }
-        if let env = ProcessInfo.processInfo.environment["CLIPKIT_ROOT"] { return Library(root: URL(fileURLWithPath: env)) }
         return Library(root: fm.homeDirectoryForCurrentUser.appendingPathComponent("clip"))
     }
 
@@ -126,7 +127,7 @@ public struct StreamData: Sendable {
     /// 不然同一句会出现两遍；旧文件只留下新文件没覆盖到的台词。
     static func loadASR(_ dir: URL) -> ([Cue], [ClosedRange<Seconds>]) {
         let fm = FileManager.default
-        let files = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).compactMap { name -> (Double, [Cue], Date)? in
+        let files = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).compactMap { name -> (Double, [Cue], Date, String)? in
             // part_07200.ja.srt → 偏移 7200 秒
             guard name.hasSuffix(".ja.srt") else { return nil }
             let stem = name.dropLast(".ja.srt".count)
@@ -135,12 +136,15 @@ public struct StreamData: Sendable {
                   let off = Double(stem[stem.index(after: us)...]),
                   let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
             let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date ?? .distantPast
-            return (off, SRT.parse(text, offset: off), date)
+            return (off, SRT.parse(text, offset: off), date, String(stem))
         }.sorted { $0.2 > $1.2 }   // 新的在前
         var cues: [Cue] = []
         var covered: [ClosedRange<Seconds>] = []
-        for (off, part, _) in files {
-            let range = off...max(off, (part.map(\.end).max() ?? off) + 2)
+        for (off, part, _, stem) in files {
+            // 转写时记下的段尾（seg_<秒>.span）：段尾是静音时最后一句之后的部分也算转过了，不会被当成缺口再下一次
+            let span = (try? String(contentsOf: dir.appendingPathComponent(stem + ".span"), encoding: .utf8))
+                .flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let range = off...max(off, (part.map(\.end).max() ?? off) + 2, span ?? off)
             cues += part.filter { c in !covered.contains { $0.contains(c.start) } }
             covered.append(range)
         }
