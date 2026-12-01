@@ -448,6 +448,8 @@ struct BlockHeader: View {
                     Button("在侦察里看这一块") { model.showInScout(seg.id) }
                     Button("备注…") { editingNote = true }
                     Divider()
+                    Button("转写这一块（只补没转过的）") { model.transcribeCut([seg.id]) }
+                    Divider()
                     Button("导出这一块的 SRT（⌘S）") { e.exportBlock() }
                     Button("从台词重新生成初稿") { e.redraft() }
                 } label: { Image(systemName: "ellipsis") }

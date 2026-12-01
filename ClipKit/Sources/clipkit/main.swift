@@ -193,15 +193,23 @@ struct ASR: ParsableCommand {
     @Option(help: "终点，如 2:23:00") var to: String?
 
     @Flag(help: "只列出要转写的段（已转过的跳过）和每段从哪来：本地切 / 下载，不转") var plan = false
+    @Flag(help: "转写割点表里的块（只补没转过的；和 --blocks 一起用只转那几块）") var cut = false
+    @Option(help: "和 --cut 一起：只转这几块，逗号分隔") var blocks: String?
 
     struct Line: Encodable { let stage: String, fraction: Double?, detail: String }
 
     func run() throws {
+        let want = blocks.map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } } ?? []
         if plan {
             let s = try common.library.load(id)
             let a = try from.map(seconds) ?? 0, b = try to.map(seconds) ?? s.duration
-            let pieces = ASRPlan.make(stream: s, from: a, to: b)
-            if pieces.isEmpty { print("\(TimeFormat.hms(a))–\(TimeFormat.hms(b)) 都转写过了"); return }
+            var ranges = [a...b]
+            if cut {
+                guard let c = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+                ranges = ASRPlan.blockRanges(want.isEmpty ? c.enabled : c.segments.filter { want.contains($0.id) })
+            }
+            let pieces = ASRPlan.make(stream: s, ranges: ranges)
+            if pieces.isEmpty { print(cut ? "剪辑里的块都转写过了" : "\(TimeFormat.hms(a))–\(TimeFormat.hms(b)) 都转写过了"); return }
             var dl: Seconds = 0
             for p in pieces {
                 let d = p.range.upperBound - p.range.lowerBound
@@ -213,11 +221,11 @@ struct ASR: ParsableCommand {
             return
         }
         let job: JobKind
-        switch (from, to) {
+        if cut { job = .asrCut(id: id, blocks: want) } else { switch (from, to) {
         case let (a?, b?): job = .asrRange(id: id, from: try seconds(a), to: try seconds(b))
         case (nil, nil): job = .asrFull(id: id)
         default: throw ValidationError("--from 和 --to 要一起给")
-        }
+        } }
         let json = common.json
         let t0 = Date()
         try Sidecar(library: common.library).run(job) { p in
@@ -1003,16 +1011,27 @@ struct SubsSpectro: AsyncParsableCommand {
     @Argument var id: String
     @Argument var block: String
     @Option var seconds: Double = 30
+    @Option(help: "从整场第几秒开始（默认块开头），如 1:13") var from: String?
+    @Flag(help: "逐秒列出响度（dBFS），看哪里读出来是空的") var rms = false
     func run() async throws {
         let s = try common.library.load(id)
         guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }),
               let media = LocalMedia.find(streamDir: s.dir, from: seg.start, to: seg.end) else { throw ValidationError("没有这块或没有本地媒体") }
+        let a = try from.map(seconds(_:)) ?? seg.start
         let t0 = Date()
-        let samples = try await PCM.read(media: media, from: seg.start, to: seg.start + seconds)
+        let samples = try await PCM.read(media: media, from: a, to: a + self.seconds)
         let t1 = Date()
-        let sp = Spectrogram.compute(samples: samples, from: seg.start, to: seg.start + seconds, columns: 1200)
+        let sp = Spectrogram.compute(samples: samples, from: a, to: a + self.seconds, columns: 1200)
         let img = sp.image()
-        print("\(media.url.lastPathComponent) 读 \(samples.count) 采样 \(String(format: "%.2f", t1.timeIntervalSince(t0))) 秒 · FFT+图 \(String(format: "%.2f", Date().timeIntervalSince(t1))) 秒 · 图 \(img?.width ?? -1)×\(img?.height ?? -1)")
+        print("\(media.url.lastPathComponent) 读 \(samples.count) 采样（应有 \(Int(self.seconds * 16000))）\(String(format: "%.2f", t1.timeIntervalSince(t0))) 秒 · FFT+图 \(String(format: "%.2f", Date().timeIntervalSince(t1))) 秒 · 图 \(img?.width ?? -1)×\(img?.height ?? -1)")
+        if rms {
+            for k in 0..<Int(self.seconds) {
+                let lo = k * 16000, hi = min(samples.count, lo + 16000)
+                guard lo < hi else { print("\(TimeFormat.hms(a + Double(k)))  （没有采样）"); continue }
+                let r = sqrt(samples[lo..<hi].reduce(0) { $0 + $1 * $1 } / Float(hi - lo))
+                print("\(TimeFormat.hms(a + Double(k)))  \(String(format: "%6.1f", 20 * log10(max(r, 1e-7)))) dB")
+            }
+        }
     }
 }
 

@@ -67,6 +67,8 @@ struct ClipKitApp: App {
                     .disabled(model.cut?.enabled.isEmpty ?? true)
             }
             CommandMenu("转写") {
+                Button("转写剪辑里的块") { model.transcribeCut() }
+                    .disabled(model.cut?.enabled.isEmpty ?? true)
                 Button("转写选区") { model.transcribeSelection() }
                     .keyboardShortcut("t")
                     .disabled(model.selection == nil)
@@ -89,6 +91,13 @@ struct RootView: View {
     var selectionLabel: String {
         guard let s = model.selection else { return "转写选区" }
         return "转写选区 \(TimeFormat.hms(Double(s.lowerBound) * 60))–\(TimeFormat.hms(Double(s.upperBound + 1) * 60))"
+    }
+
+    /// 「转写剪辑里的块」后面写还要转多少、要不要下载（菜单打开时才算）
+    var cutASRLabel: String {
+        guard let p = model.cutASRPlan() else { return "转写剪辑里的块" }
+        if p.total < 1 { return "剪辑里的块都转写过了" }
+        return "转写剪辑里的块（还有 \(TimeFormat.hms(p.total))" + (p.download > 0 ? "，要下载 \(TimeFormat.hms(p.download)) 音频）" : "，全部本地切）")
     }
 
     var transcriptHelp: String {
@@ -148,6 +157,8 @@ struct RootView: View {
             ToolbarItemGroup {
                 // 不常用的收进一个菜单：转写、手动下载素材
                 Menu {
+                    Button(cutASRLabel) { model.transcribeCut() }
+                        .disabled(model.cut?.enabled.isEmpty ?? true)
                     Button("整场转写") { model.transcribeAll() }
                         .disabled(model.loaded == nil)
                     Button(selectionLabel) { model.transcribeSelection() }

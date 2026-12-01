@@ -73,6 +73,22 @@ enum HeadlessJob {
                     return false
                 }
             }
+            if parts.count == 2, parts[0] == "asr-cut" {
+                // 转写剪辑里的块：asr-cut:<ID>[:A,B]，和剪辑页 / 转写菜单的「转写剪辑里的块」同一条路
+                let f = parts[1].split(separator: ":").map(String.init)
+                let blocks = f.count > 1 ? f[1].split(separator: ",").map(String.init) : []
+                do {
+                    let last = Last()
+                    try sidecar.run(.asrCut(id: f[0], blocks: blocks)) { p in
+                        if last.swap(p.stage) != p.stage { log.write("\(p.stage) \(p.detail.prefix(100))") }
+                    }
+                    log.write("done")
+                    return true
+                } catch {
+                    log.write("failed: \(error)")
+                    return false
+                }
+            }
             if parts.count == 2, parts[0] == "asr" {
                 // 转写一段：asr:<ID>:<起秒>-<止秒>，和 app 里 ⌘T 走同一条路（下载这段音频 → ASR → 合并）
                 let f = parts[1].split(separator: ":").map(String.init)

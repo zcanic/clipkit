@@ -310,6 +310,21 @@ final class AppModel {
         jobs.enqueue(.asrFull(id: id))
     }
 
+    /// 转写剪辑里的块（不给 = 所有启用的块）：只补没 ASR 的部分，本地有素材就直接切、不下载
+    func transcribeCut(_ blocks: [String] = []) {
+        guard let id = selectedID, cut?.enabled.isEmpty == false else { return }
+        jobs.enqueue(.asrCut(id: id, blocks: blocks))
+    }
+
+    /// 剪辑块里还要转写多少、其中要下载多少（菜单上显示）
+    func cutASRPlan(_ blocks: [String] = []) -> (total: Seconds, download: Seconds)? {
+        guard let s = loaded?.data, let cut else { return nil }
+        let segs = blocks.isEmpty ? cut.enabled : cut.segments.filter { blocks.contains($0.id) }
+        let p = ASRPlan.make(stream: s, ranges: ASRPlan.blockRanges(segs))
+        let d = { (x: ASRPlan.Piece) in x.range.upperBound - x.range.lowerBound }
+        return (p.reduce(0) { $0 + d($1) }, p.filter { $0.local == nil }.reduce(0) { $0 + d($1) })
+    }
+
     func transcribeSelection() {
         guard let id = selectedID, let s = selection else { return }
         jobs.enqueue(.asrRange(id: id, from: Double(s.lowerBound) * 60, to: Double(s.upperBound + 1) * 60))

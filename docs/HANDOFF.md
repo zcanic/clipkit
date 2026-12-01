@@ -120,6 +120,13 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 - 达芬奇正在播放 / 渲染时同时转写的内存。
 - 前台手感：成片条拖动排序、块内剪切的小签 / ⇧ 拖 / X、⌃−/⌃= 调起止、F 键、备注弹窗、⌘F、两栏跟随的流畅度（只看过快照或后台点过）。
 - 粗筛池多场时的排序、转成侦察的全流程没在真窗口点过。
+- 剪辑页（11-28）：换块画面不闪：同一个文件只 seek 不重建播放器；换文件用常驻的 `PlayerHost`（两层 AVPlayerLayer，新层 `isReadyForDisplay` 后才拿掉旧层，关掉隐式动画，不淡入）。「跳过剪掉的」两态同图标同字数固定高，条不再变高；安静按钮按下 0.95 弹簧缩放。只用快照看过版面 ✅；12-01 用户真机确认换块已经不闪 ✅；**没验证**：✦ 菜单在 app 里实际开 Alma 线程（命令行 `clipkit alma --print` 和单测过了）。
+- 转写只补缺口（11-28）：`ASRPlan.gaps/split/make`（Media.swift）算还没 ASR 的段、按本地素材文件头尾切开；`Sidecar.transcribeGaps` 本地有就 ffmpeg 切、没有才分段下载；`asr/seg_<秒>.span` 记段尾（`loadASR` 读）。单测 + `asr --plan` 在 McUk / 8Eqv 上看过计划、ffmpeg 切 13 秒验过 ✅；**没验证**：app 里真跑一次「本地切 → 转写 → 合并」整条链。
+- 空档阈值（11-28）：`CutSegment.tighten`（`Tightening{minGap,pad}`，nil = 4 / 0.5）；`Tighten.gaps/removals/keep` 参数不给就读 `seg.tightening`，所有调用点自动跟着。CLI `cut gaps`，app 块头「剪 N 处」弹出调节。单测 + 快照看过块头 ✅；**没验证**：app 里实际拖阈值时斜纹 / 长度即时刷新的手感，改阈值后送达芬奇。
+
+- 波形 / 频谱卡死（12-01）：`PCM.decode`（Spectrogram.swift）把阻塞的解码循环挪到 GCD 队列、支持取消，`Waveform.compute` 和 `PCM.read` 都走它；app 里频谱不再套 `Task.detached`（取消能传进去），换块取消旧的波形任务。用真实素材复现过卡死（13 个并发读挂住），修后 40 个 + 波形 8 秒读完 ✅；单测 `manyConcurrentReadsDoNotDeadlock`。12-01 重启后在 Fpr4KDb3m2o A 块（24 分钟）开头和 23:07 处看过，频谱、波形都正常 ✅。
+
+- 转写剪辑的块（12-01）：`JobKind.asrCut(id, blocks)` → `ASRPlan.blockRanges`（每块 ±3 秒、重叠合并）→ `transcribeGaps(ranges:)`。入口：转写菜单（标出还剩多少 / 要下载多少）、块头「…」、`asr --cut`、`asr-cut:` 无界面任务。`--plan` 在 Fpr4KDb3m2o 上看过：11 块全部本地切、下载 0 MB ✅；12-01 在 app 里真跑：11 段 ffmpeg 本地切 → ASR → 合并全部成功，0 下载 ✅。转完后块的字幕要在打开时（或 clipkit 读块时）才换成 ASR，换之前切空档还按旧的 YouTube 底稿算（Fpr4KDb3m2o 的 C/D/H–K 一度只切出 0–2 处）。
 
 ## 8. 坑（详细的在 README）
 
@@ -141,6 +148,27 @@ open -n -g ClipKit/build/ClipKit.app --env CLIPKIT_JOB=<任务> --env CLIPKIT_JO
 4. 粗筛池的对比表进 app 的体验打磨；多场排序。
 5. P6：MCP 服务 + 内嵌 agent 面板。
 
-- 剪辑页（11-28）：换块画面不闪：同一个文件只 seek 不重建播放器；换文件用常驻的 `PlayerHost`（两层 AVPlayerLayer，新层 `isReadyForDisplay` 后才拿掉旧层，关掉隐式动画，不淡入）。「跳过剪掉的」两态同图标同字数固定高，条不再变高；安静按钮按下 0.95 弹簧缩放。只用快照看过版面 ✅；**没验证**：真机换块（本地视频跨文件）是否完全不闪、✦ 菜单在 app 里实际开 Alma 线程（命令行 `clipkit alma --print` 和单测过了）。
-- 转写只补缺口（11-28）：`ASRPlan.gaps/split/make`（Media.swift）算还没 ASR 的段、按本地素材文件头尾切开；`Sidecar.transcribeGaps` 本地有就 ffmpeg 切、没有才分段下载；`asr/seg_<秒>.span` 记段尾（`loadASR` 读）。单测 + `asr --plan` 在 McUk / 8Eqv 上看过计划、ffmpeg 切 13 秒验过 ✅；**没验证**：app 里真跑一次「本地切 → 转写 → 合并」整条链。
-- 空档阈值（11-28）：`CutSegment.tighten`（`Tightening{minGap,pad}`，nil = 4 / 0.5）；`Tighten.gaps/removals/keep` 参数不给就读 `seg.tightening`，所有调用点自动跟着。CLI `cut gaps`，app 块头「剪 N 处」弹出调节。单测 + 快照看过块头 ✅；**没验证**：app 里实际拖阈值时斜纹 / 长度即时刷新的手感，改阈值后送达芬奇。
+## 10. BGM 库（12-01 调研完，用户说之后再下载）
+
+声效库已经建好（`素材库/声效`，见 `素材库/README.md`），**BGM 一首都还没下**。调研结论：
+
+**切片圈实际在用什么**：OpenTracks（原 DOVA-SYNDROME，2026-09-15 改名，约 1.9 万首）是事实标准，にじさんじ等切片的简介里最常见；其次是魔王魂（692 首，游戏 / 奇幻多），再次是甘茶の音楽工房（500+ 首，治愈、日常，适合雑談铺底）。B 站熟肉多半沿用同一批。观众耳熟的定番曲大多出自 OpenTracks：「カッツェ」（片尾）、「おやおや？」「野良猫は宇宙を目指した」「少年達の夏休み的なBGM」「Escort」「追いかけっこキャッハー」「うさぎのカフェテリア」、鷹尾まさき的悬疑 / 搞笑曲。
+
+**规约（12-01 读的原文）**：
+
+| 站 | 收益化 | 署名 | 脚本下载 | Content ID |
+|---|---|---|---|---|
+| OpenTracks | 可以（只限当背景音乐用） | 原则不要 | **禁止 bot 自动收集**；会员 ¥5/月有官方「一括ダウンロード」 | 作者不得登记；照规约用不会被申诉 |
+| 魔王魂 | 可以 | 可选（「音楽：魔王魂」） | 规约没禁，但限量：未登录 5 首/天、登录 10 首/天 | 误认领联系魔王魂处理；禁止 AI 学习 / 改编 |
+| 甘茶 | 可以 | 可选（「甘茶の音楽工房」） | 没写；禁直链，要走下载页 | 禁止登记 |
+| BGMer / Pixabay | 可以 | 不要 | **禁止** | BGMer 不申诉 |
+| H/MIX GALLERY | 可以 | 可选 | 有「まとめてダウンロード」 | **曲子登记了 Content ID**，正常用也可能被认领 → 不用 |
+
+共同红线：都禁止把音频文件本身再分发，和声效一样不能把文件夹发给别人。
+
+**定好的方案**（用户还没开始，下载前先问）：
+1. OpenTracks 不写爬虫：用户自己开 ¥5/月会员用官方一括下载，或者 agent 出一份「定番曲 + 按用途挑的几十首」清单带链接，用户在浏览器里点下载。会员和付款都是用户自己操作。
+2. 甘茶：可以脚本慢速下（全部约 1.2 GB，或只挑雑談 / 日常 / 搞笑一两百首）。
+3. 魔王魂：受每日限量，只挑二三十首游戏 / 搞笑 / 紧张的，分几天下。
+4. 下好的放 `素材库/BGM/_待分类/<站>/`，沿用 `素材库/_build` 的分类 → 命名 → 试听页 → `powerbin.py` 导进达芬奇共享媒体夹的流程。按切片用途分：雑談铺底、搞笑翻车、紧张危机、温馨感动、开场、片尾、悬疑；统一响度，标出能不能循环；`来源清单.csv` 记来源页和授权。
+5. 之后：导出到达芬奇时按字幕时间给 BGM 轨打音量关键帧（有人说话自动压低），先实测达芬奇读不读 FCPXML 里的音量关键帧。

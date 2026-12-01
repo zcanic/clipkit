@@ -179,6 +179,20 @@ public enum ASRPlan {
         public let offset: Seconds
     }
 
+    /// 剪辑块要转写的范围：每块前后各多 3 秒（句子常跨过入出点），重叠的并起来
+    public static func blockRanges(_ segs: [CutSegment], handle: Seconds = 3) -> [ClosedRange<Seconds>] {
+        var out: [ClosedRange<Seconds>] = []
+        for r in segs.map({ max(0, $0.start - handle)...($0.end + handle) }).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let l = out.last, r.lowerBound <= l.upperBound { out[out.count - 1] = l.lowerBound...max(l.upperBound, r.upperBound) } else { out.append(r) }
+        }
+        return out
+    }
+
+    /// 这几段时间里要转写的段，以及每段从哪来
+    public static func make(stream s: StreamData, ranges: [ClosedRange<Seconds>]) -> [Piece] {
+        ranges.flatMap { make(stream: s, from: $0.lowerBound, to: $0.upperBound) }
+    }
+
     /// 这场 [from, to] 要转写的段，以及每段从哪来
     public static func make(stream s: StreamData, from: Seconds, to: Seconds) -> [Piece] {
         let manifest = MediaManifest.load(from: s.dir)

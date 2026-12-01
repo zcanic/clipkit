@@ -245,6 +245,35 @@ import Testing
         #expect(back.start == 100 && back.mins.count == w.mins.count)
     }
 
+    /// 12-01：频谱每次滚动都读一次音频，以前读的循环阻塞在 Swift 协作线程池里，同时读十几个就整池卡死（波形一直「正在计算」）。
+    /// 现在解码在自己的 GCD 线程上：40 个读 + 一个波形同时跑也要全部读完；取消的读要停下来。
+    @Test func manyConcurrentReadsDoNotDeadlock() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1])
+            let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16000 * 60)!
+            buf.frameLength = 16000 * 60
+            for i in 0..<Int(buf.frameLength) { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 2 * .pi * 440 / 16000) }
+            try file.write(from: buf)
+        }
+        let m = LocalMedia(url: url, fileStart: 0, hasVideo: false)
+        let finished = try await withThrowingTaskGroup(of: Int.self) { g -> Int in
+            g.addTask { _ = try await Waveform.compute(media: m, from: 0, to: 60); return 1 }
+            for k in 0..<40 { g.addTask { _ = try await PCM.read(media: m, from: Double(k), to: Double(k) + 15); return 1 } }
+            // 卡死的话这里 60 秒后报错，而不是让测试一直挂着
+            g.addTask { try await Task.sleep(for: .seconds(60)); throw ClipError.missing("读音频卡死了") }
+            var n = 0
+            for try await x in g { n += x; if n == 41 { g.cancelAll(); break } }
+            return n
+        }
+        #expect(finished == 41)
+        let t = Task { try await PCM.read(media: m, from: 0, to: 60) }
+        t.cancel()
+        let r = await t.result
+        if case .success(let s) = r { #expect(s.count <= 16000 * 60 + 2048) }   // 取消得太晚也可能读完，但不能卡住
+    }
+
     @Test func spectrogramFindsTheTone() {
         // 2 秒：前 1 秒 440 Hz，后 1 秒 2000 Hz
         let sr = 16000.0

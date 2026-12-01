@@ -45,49 +45,23 @@ public struct Waveform: Sendable, Equatable {
 
     /// 流式读取 [from, to)：解码成 16 kHz 单声道 Float32，边读边算峰值，不把整段音频留在内存里。
     public static func compute(media: LocalMedia, from: Seconds, to: Seconds, bin: Seconds = 0.01) async throws -> Waveform {
-        let asset = AVURLAsset(url: media.url)
-        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
-            throw ClipError.missing("没有音轨：\(media.url.lastPathComponent)")
+        final class Peaks: @unchecked Sendable {
+            var mins: [Float] = [], maxs: [Float] = []
+            var lo: Float = 0, hi: Float = 0, count = 0
         }
-        let reader = try AVAssetReader(asset: asset)
-        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsNonInterleaved: false,
-            AVLinearPCMIsBigEndianKey: false,
-        ])
-        out.alwaysCopiesSampleData = false
-        reader.add(out)
-        let a = max(0, from - media.fileStart), b = max(a, to - media.fileStart)
-        reader.timeRange = CMTimeRange(start: CMTime(seconds: a, preferredTimescale: 1000),
-                                       duration: CMTime(seconds: b - a, preferredTimescale: 1000))
-        guard reader.startReading() else { throw reader.error ?? ClipError.missing("读不了音频") }
-
         let per = max(1, Int(sampleRate * bin))
-        var mins: [Float] = [], maxs: [Float] = []
-        mins.reserveCapacity(Int((b - a) / bin) + 8); maxs.reserveCapacity(mins.capacity)
-        var lo: Float = 0, hi: Float = 0, count = 0
-        while let sb = out.copyNextSampleBuffer() {
-            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-            var length = 0
-            var ptr: UnsafeMutablePointer<Int8>?
-            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == noErr, let ptr else { continue }
-            let n = length / MemoryLayout<Float>.size
-            ptr.withMemoryRebound(to: Float.self, capacity: n) { f in
-                for i in 0..<n {
-                    let v = f[i]
-                    if count == 0 { lo = v; hi = v } else { lo = min(lo, v); hi = max(hi, v) }
-                    count += 1
-                    if count == per { mins.append(lo); maxs.append(hi); count = 0 }
-                }
+        let p = Peaks()
+        p.mins.reserveCapacity(Int(max(0, to - from) / bin) + 8); p.maxs.reserveCapacity(p.mins.capacity)
+        // 解码在 PCM 的 GCD 线程上（见 PCM.decodeQueue：不能在协作线程池里阻塞读）
+        let start = try await PCM.decode(media: media, from: from, to: to, sampleRate: sampleRate) { f in
+            for v in f {
+                if p.count == 0 { p.lo = v; p.hi = v } else { p.lo = min(p.lo, v); p.hi = max(p.hi, v) }
+                p.count += 1
+                if p.count == per { p.mins.append(p.lo); p.maxs.append(p.hi); p.count = 0 }
             }
         }
-        if count > 0 { mins.append(lo); maxs.append(hi) }
-        if reader.status == .failed { throw reader.error ?? ClipError.missing("音频解码失败") }
-        return Waveform(start: media.fileStart + a, bin: bin, mins: mins, maxs: maxs)
+        if p.count > 0 { p.mins.append(p.lo); p.maxs.append(p.hi) }
+        return Waveform(start: start, bin: bin, mins: p.mins, maxs: p.maxs)
     }
 
     // MARK: 缓存：subs/<块>.peaks（Float16 min/max 交错）+ 头部 16 字节（start、bin）

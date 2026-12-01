@@ -7,6 +7,8 @@ public enum JobKind: Sendable, Equatable, Codable {
     case asrFull(id: String)
     /// 只转写一段：下载这段音频 → ASR → asr/seg_<起始秒>.ja.srt
     case asrRange(id: String, from: Seconds, to: Seconds)
+    /// 转写剪辑里的块（blocks 为空 = 所有启用的块）：只补还没 ASR 的部分，本地有素材就直接切
+    case asrCut(id: String, blocks: [String] = [])
     /// 逐分钟嵌入（进程内，不走边车）
     case embed(id: String)
     /// 按割点表下载视频片段（带前后余量，相邻段合并），写进 video/manifest.json
@@ -23,6 +25,7 @@ public enum JobKind: Sendable, Equatable, Codable {
         case .scout: return "侦察"
         case .asrFull: return "整场转写"
         case .asrRange(_, let a, let b): return "转写 \(TimeFormat.hms(a))–\(TimeFormat.hms(b))"
+        case .asrCut(_, let b): return b.isEmpty ? "转写剪辑的块" : "转写 \(b.joined(separator: " ")) 块"
         case .embed: return "嵌入"
         case .fetchCut: return "下载片段"
         case .storyboard(_, let level, _, _): return level == "sb1" ? "缩略图" : "预览图"
@@ -34,7 +37,7 @@ public enum JobKind: Sendable, Equatable, Codable {
     public var streamID: String? {
         switch self {
         case .scout(let url): return Sidecar.videoID(from: url)
-        case .asrFull(let id), .asrRange(let id, _, _), .embed(let id), .fetchCut(let id), .storyboard(let id, _, _, _), .comments(let id): return id
+        case .asrFull(let id), .asrRange(let id, _, _), .asrCut(let id, _), .embed(let id), .fetchCut(let id), .storyboard(let id, _, _, _), .comments(let id): return id
         case .scan: return nil
         }
     }
@@ -102,7 +105,7 @@ extension Sidecar {
         case .asrFull(let id):
             // 已经转过一部分（或本地有素材）：整场也只补缺口，不再下整场音频
             if let s = try? library.load(id), !s.asrCoverage.isEmpty || !MediaManifest.load(from: s.dir).files.isEmpty {
-                try transcribeGaps(id: id, from: 0, to: s.duration, handle: handle, onProgress: onProgress)
+                try transcribeGaps(id: id, ranges: [0...s.duration], handle: handle, onProgress: onProgress)
                 return
             }
             let dir = library.streamsDir.appendingPathComponent(id)
@@ -151,17 +154,24 @@ extension Sidecar {
             }
 
         case .asrRange(let id, let from, let to):
-            try transcribeGaps(id: id, from: from, to: to, handle: handle, onProgress: onProgress)
+            try transcribeGaps(id: id, ranges: [from...to], handle: handle, onProgress: onProgress)
+
+        case .asrCut(let id, let blocks):
+            let s = try library.load(id)
+            guard let cut = Cut.load(from: s.dir) else { throw Failure.failed("这场还没有割点表") }
+            let segs = blocks.isEmpty ? cut.enabled : cut.segments.filter { blocks.contains($0.id) }
+            guard !segs.isEmpty else { throw Failure.failed("没有要转写的块") }
+            try transcribeGaps(id: id, ranges: ASRPlan.blockRanges(segs), handle: handle, onProgress: onProgress)
         }
     }
 
     /// 只转写 [from, to] 里还没有 ASR 的段：已转过的跳过；本地有视频 / 整场音频的段直接用 ffmpeg 切出来（不花流量），
     /// 其余的才从 YouTube 分段下载那一小段音频。每段转完记下段尾（asr/seg_<秒>.span），下次不会把段尾的静音当成缺口。
-    func transcribeGaps(id: String, from: Seconds, to: Seconds, handle: JobHandle,
+    func transcribeGaps(id: String, ranges: [ClosedRange<Seconds>], handle: JobHandle,
                         onProgress: @escaping @Sendable (JobProgress) -> Void) throws {
         let s = try library.load(id)
         let dir = s.dir
-        let pieces = ASRPlan.make(stream: s, from: from, to: to)
+        let pieces = ASRPlan.make(stream: s, ranges: ranges)
         if pieces.isEmpty {
             onProgress(JobProgress(stage: "这段已经转写过了", fraction: 1, detail: ""))
             return

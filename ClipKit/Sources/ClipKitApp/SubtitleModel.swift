@@ -23,6 +23,7 @@ final class SubtitleEditor {
     var spectro: (start: Seconds, end: Seconds, image: CGImage)?
     @ObservationIgnored private var spectroKey = ""
     @ObservationIgnored private var spectroTask: Task<Void, Never>?
+    @ObservationIgnored private var waveTask: Task<Void, Never>?
     var player: AVPlayer?
     var message: String?
     /// 选中一条就从头播放它
@@ -84,14 +85,17 @@ final class SubtitleEditor {
 
     private func loadWave(stream: StreamData, seg: CutSegment) {
         wave = nil
+        waveTask?.cancel(); waveTask = nil
+        waveLoading = false
         let cache = stream.dir.appendingPathComponent("subs/\(seg.id).peaks")
         if let w = Waveform.load(from: cache), w.start <= seg.start + 0.05, w.end >= seg.end - 0.05 { wave = w; return }
         guard let media = LocalMedia.find(streamDir: stream.dir, from: seg.start, to: seg.end) else { return }
         waveLoading = true
         let id = seg.id
-        Task {
+        waveTask?.cancel()
+        waveTask = Task {
             let w = try? await Waveform.compute(media: media, from: seg.start, to: seg.end)
-            guard self.blockID == id else { return }
+            guard self.blockID == id, !Task.isCancelled else { return }
             self.wave = w
             self.waveLoading = false
             try? w?.save(to: cache)
@@ -118,9 +122,10 @@ final class SubtitleEditor {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             let cols = min(width, 2400)
+            // 直接 await（不套 Task.detached）：视图又变了、这个 Task 被取消时，正在读的音频也跟着停下，不会越积越多
+            guard let samples = try? await PCM.read(media: blockMedia, from: a, to: a + span), !Task.isCancelled else { return }
             let img: CGImage? = await Task.detached(priority: .userInitiated) {
-                guard let samples = try? await PCM.read(media: blockMedia, from: a, to: a + span) else { return nil }
-                return Spectrogram.compute(samples: samples, from: a, to: a + span, columns: cols).image()
+                Spectrogram.compute(samples: samples, from: a, to: a + span, columns: cols).image()
             }.value
             guard !Task.isCancelled, self.spectroKey == key, let img else { return }
             self.spectro = (a, a + span, img)
