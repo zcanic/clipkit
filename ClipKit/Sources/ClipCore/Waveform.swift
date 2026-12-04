@@ -14,7 +14,7 @@ public struct LocalMedia: Sendable, Equatable {
 
     public static func find(streamDir: URL, from a: Seconds, to b: Seconds) -> LocalMedia? {
         let fm = FileManager.default
-        if let f = MediaManifest.load(from: streamDir).covering(a, b) {
+        if let f = MediaManifest.load(from: streamDir).covering(a, b, lenient: true) {
             return LocalMedia(url: streamDir.appendingPathComponent("video/\(f.file)"), fileStart: f.start, hasVideo: true)
         }
         let full = streamDir.appendingPathComponent("audio/full.m4a")

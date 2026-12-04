@@ -906,3 +906,97 @@ import Testing
         #expect(Tightening(minGap: 0.3, pad: 5).clamped() == Tightening(minGap: 1, pad: 0.5))
     }
 }
+
+@Suite struct RegroupTests {
+    func doc() -> (SubtitleDoc, [Cue]) {
+        let frags = [Cue(start: 0, end: 1, text: "これは"), Cue(start: 1, end: 2, text: "お菓子"),
+                     Cue(start: 2.2, end: 3, text: "だよ。"), Cue(start: 3.5, end: 4, text: "うん。")]
+        var a = SubCue(start: 0, end: 2, asr: "これはお菓子", zh: "这是"); a.draft = true
+        var b = SubCue(start: 2.2, end: 3, asr: "だよ。", zh: "零食啦"); b.draft = true
+        let c = SubCue(start: 3.5, end: 4, asr: "うん。", zh: "嗯")   // 人写的
+        return (SubtitleDoc(streamID: "x", blockID: "A", blockStart: 0, blockEnd: 4, cues: [a, b, c]), frags)
+    }
+    func frag(_ f: [Cue]) -> Regroup.Fragments { { c in f.filter { $0.start >= c.start - 0.01 && $0.start < c.end } } }
+
+    @Test func mergeAndSplit() throws {
+        var (d, f) = doc()
+        let r = try Regroup.apply(try Regroup.parse("1@これは\t这个\n1-2\t是零食啦\n"), to: &d, fragments: frag(f))
+        #expect(d.cues.count == 3)
+        #expect(d.cues[0].japanese == "これは" && d.cues[0].end == 1)
+        #expect(d.cues[1].japanese == "お菓子だよ。" && d.cues[1].start == 1 && d.cues[1].end == 3)
+        #expect(d.cues[1].zh == "是零食啦" && d.cues[1].isDraft)
+        #expect(r.map[2] == 2 && r.map[3] == 3)
+    }
+
+    @Test func refusesHumanLinesAndDangling() throws {
+        var (d, f) = doc()
+        #expect(throws: Regroup.Failure.self) { try Regroup.apply(try Regroup.parse("2-3\t零食啦嗯\n"), to: &d, fragments: frag(f)) }
+        #expect(throws: Regroup.Failure.self) { try Regroup.apply(try Regroup.parse("1@これは\t这个\n"), to: &d, fragments: frag(f)) }
+        #expect(d.cues.count == 3)
+    }
+
+    @Test func oneRegrouperPerBlock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rg-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try Regroup.claim(dir, block: "A", agent: "a"))
+        #expect(try Regroup.claim(dir, block: "A", agent: "a"))      // 同一个人续上
+        #expect(try !Regroup.claim(dir, block: "A", agent: "b"))
+        #expect(Review.activeClaims(dir, block: "A").isEmpty)        // 自己的重组认领不挡自己写
+        try Regroup.finish(dir, block: "A", agent: "a")
+        #expect(Regroup.state(dir, block: "A").0 == .done)
+        #expect(try !Regroup.claim(dir, block: "A", agent: "b"))
+    }
+
+    @Test func suspectsFlagBrokenLines() {
+        let (d, _) = doc()
+        var e = d
+        e.cues[0].asr = "口がめっちゃ"; e.cues[1].start = 2.1; e.cues[1].asr = "に反応"
+        #expect(Regroup.suspects(e)[1] != nil)
+    }
+}
+
+@Suite struct AlignTests {
+    @Test func subtitlesFollowAMovedBlock() {
+        // 字幕是块在 100–200 时做的；块挪到 1000–1100
+        var a = SubCue(start: 120, end: 122, asr: "旧", zh: "旧的草稿"); a.draft = true
+        let human = SubCue(start: 150, end: 152, asr: "人", zh: "人写的")
+        var d = SubtitleDoc(streamID: "x", blockID: "B", blockStart: 100, blockEnd: 200, cues: [a, human])
+        let t = [Cue(start: 1010, end: 1012, text: "新しい"), Cue(start: 1050, end: 1052, text: "台詞")]
+        let block = CutSegment(id: "B", start: 1000, end: 1100, title: "")
+        #expect(d.drift(block: block) == .init(outside: 1, humanOutside: 1))
+        let r = d.align(transcript: t, block: block)
+        #expect(r.moved.map(\.zh) == ["旧的草稿"] && r.added == 2)
+        #expect(d.cues.contains { $0.zh == "人写的" })           // 人写的不动
+        #expect(d.cues.filter { $0.start >= 1000 }.count == 2)
+        // 幂等
+        let again = d.align(transcript: t, block: block)
+        #expect(again.moved.isEmpty && again.added == 0)
+    }
+}
+
+@Suite struct ClaimResumeTests {
+    @Test func aWorkerGetsItsOwnClaimBack() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cl-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let w = [1...10, 11...20]
+        #expect(try Review.claimNext(dir, block: "A", pass: 0, windows: w, agent: "a") == 1...10)
+        #expect(try Review.claimNext(dir, block: "A", pass: 0, windows: w, agent: "b") == 11...20)
+        #expect(try Review.claimNext(dir, block: "A", pass: 0, windows: w, agent: "a") == 1...10)   // 断了重来：还是自己那段
+        #expect(try Review.claimNext(dir, block: "A", pass: 0, windows: w, agent: "c") == nil)
+    }
+}
+
+@Suite struct RetimeTests {
+    @Test func flashesGrowIntoTheGap() {
+        var a = SubCue(start: 10, end: 10.3, asr: "嗯", zh: "嗯"); a.draft = true
+        var b = SubCue(start: 10.6, end: 12, asr: "そうだね", zh: "是啊"); b.draft = true
+        var c = SubCue(start: 20, end: 20.2, asr: "わ", zh: "哇"); c.draft = true
+        let human = SubCue(start: 30, end: 30.2, asr: "え", zh: "诶")
+        var d = SubtitleDoc(streamID: "x", blockID: "A", blockStart: 0, blockEnd: 40, cues: [a, b, c, human])
+        #expect(d.retime() == 2)
+        #expect(d.cues[0].end <= d.cues[1].start)                 // 不压到下一句
+        #expect(d.cues[0].duration >= 0.75)                       // 往前借了空档
+        #expect(abs(d.cues[2].duration - 0.8) < 0.01)
+        #expect(d.cues[3].duration < 0.3)                         // 定稿不动
+    }
+}

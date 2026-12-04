@@ -57,10 +57,13 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
     }
 
     static func draft(transcript: [Cue], streamID: String, block: CutSegment) -> SubtitleDoc {
+        func last(_ cs: [SubCue]) -> SubCue? { cs.last }
         var cues: [SubCue] = []
         for c in transcript where c.start >= block.start && c.start < block.end {
             let end = min(c.end, block.end)
-            if var last = cues.last, c.start - last.end < 0.6, last.asr.count + c.text.count <= 24,
+            // 接上：间隔很短；或者前后有一边只有一两个字（ASR 把「なん / て」「六 / 万だ」切开了），间隔再长一点也接
+            let short = last(cues).map { $0.asr.count <= 3 } == true || c.text.count <= 3
+            if var last = cues.last, c.start - last.end < (short ? 1.5 : 0.6), last.asr.count + c.text.count <= 24,
                !"。？！?!".contains(last.asr.last ?? " ") {
                 last.asr += c.text
                 last.end = max(last.end, end)
@@ -181,7 +184,8 @@ public struct SubtitleDoc: Codable, Sendable, Equatable {
         (cues.filter(\.isProofread).count, cues.filter(\.isTranslated).count, cues.count)
     }
     /// agent 草稿、等人看的句数
-    public var drafts: Int { cues.filter(\.isDraft).count }
+    /// 草稿标记还在、但中文被清空的句子（重组 / 扫描故意留空的语气词）不算待审，也不算定稿
+    public var drafts: Int { cues.filter { $0.isDraft && ($0.isTranslated || $0.isProofread) }.count }
 
     // MARK: 存取
 

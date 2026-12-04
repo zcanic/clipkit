@@ -57,12 +57,25 @@ public enum Review {
 
     static func name(_ pass: Int, _ r: ClosedRange<Int>) -> String { "p\(pass)_\(r.lowerBound)-\(r.upperBound)" }
 
+    /// 这一轮扫完的窗口盖住的句子编号
+    static func covered(_ streamDir: URL, block: String, pass: Int) -> Set<Int> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir(streamDir, block: block).path)) ?? []
+        var out = Set<Int>()
+        for n in names where n.hasPrefix("p\(pass)_") && n.hasSuffix(".done") {
+            let p = n.dropFirst("p\(pass)_".count).dropLast(5).split(separator: "-").compactMap { Int($0) }
+            if p.count == 2, p[0] <= p[1] { out.formUnion(p[0]...p[1]) }
+        }
+        return out
+    }
+
     public enum WindowState: String, Codable, Sendable { case open, claimed, done }
 
     public static func state(_ streamDir: URL, block: String, pass: Int, window r: ClosedRange<Int>, now: Date = Date()) -> WindowState {
         let d = dir(streamDir, block: block), n = name(pass, r)
         let fm = FileManager.default
         if fm.fileExists(atPath: d.appendingPathComponent("\(n).done").path) { return .done }
+        // 重组改了句数、窗口重新切过：旧窗口扫完的范围盖住了这个窗口，也算扫完
+        if covered(streamDir, block: block, pass: pass).isSuperset(of: Set(r)) { return .done }
         let claim = d.appendingPathComponent("\(n).claim")
         guard let attrs = try? fm.attributesOfItem(atPath: claim.path), let m = attrs[.modificationDate] as? Date else { return .open }
         return now.timeIntervalSince(m) > staleAfter ? .open : .claimed
@@ -73,6 +86,14 @@ public enum Review {
                                  now: Date = Date()) throws -> ClosedRange<Int>? {
         let d = dir(streamDir, block: block)
         try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        // 自己认领了还没交差的窗口先还给自己（工人断过、重来时接着做，不会被当成「别人在翻」卡 30 分钟）
+        for r in windows where state(streamDir, block: block, pass: pass, window: r, now: now) == .claimed {
+            let u = d.appendingPathComponent("\(name(pass, r)).claim")
+            if let who = try? String(contentsOf: u, encoding: .utf8), who.split(separator: "\t").first.map(String.init) == agent {
+                try? "\(agent)\t\(ISO8601DateFormatter().string(from: now))\n".write(to: u, atomically: true, encoding: .utf8)
+                return r
+            }
+        }
         for r in windows where state(streamDir, block: block, pass: pass, window: r, now: now) == .open {
             let path = d.appendingPathComponent("\(name(pass, r)).claim").path
             // 认领文件还在、而且确实过期了才删（刚被别人抢到的新认领不能删）；删和抢之间别人抢到也没关系，O_EXCL 保证只有一个成功

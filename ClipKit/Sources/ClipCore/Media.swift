@@ -33,8 +33,14 @@ public struct MediaManifest: Codable, Sendable {
     }
 
     /// 完整覆盖 [a, b] 的文件（取最短的那个）
-    public func covering(_ a: Seconds, _ b: Seconds) -> MediaFile? {
-        files.filter { $0.start <= a + 0.01 && $0.end >= b - 0.01 }.min { $0.duration < $1.duration }
+    public func covering(_ a: Seconds, _ b: Seconds, lenient: Bool = false) -> MediaFile? {
+        if let f = files.filter({ $0.start <= a + 0.01 && $0.end >= b - 0.01 }).min(by: { $0.duration < $1.duration }) { return f }
+        guard lenient else { return nil }
+        // lenient（只给播放 / 波形用）：块尾拖过了直播结尾（或块头早于开播）：素材本来就只有这么长。一个文件盖住了块的 95% 以上也用它，
+        // 不然整块都退回串流，看着像「素材没了」
+        let need = max(0.01, b - a)
+        return files.filter { min($0.end, b) - max($0.start, a) >= need * 0.95 }
+            .max { (min($0.end, b) - max($0.start, a)) < (min($1.end, b) - max($1.start, a)) }
     }
 
     /// [a, b] 里还没有素材的时段（所有文件合起来看，不要求一个文件盖住整段）

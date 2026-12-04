@@ -19,9 +19,10 @@ struct AgentMenu: View {
 
     var body: some View {
         Menu {
-            Button("交给 Alma：翻译这一块（翻译 → 两轮扫描 → 审校）") { spawn(.coordinator, [seg.id]) }
+            Button("交给 Alma：翻译这一块（翻译 → 两轮扫描 → 审校 → 重组断句）") { spawn(.coordinator, [seg.id]) }
             Button("交给 Alma：翻译整场") { spawn(.coordinator, nil) }
             Button("交给 Alma：这一块再扫一轮") { spawn(.rescan, [seg.id]) }
+            Button("交给 Alma：这一块重组断句") { spawn(.regroup, [seg.id]) }
             Divider()
             Button("复制这一块的提示词") { copy(.coordinator, [seg.id]) }
             Button("编辑提示词模板…") { NSWorkspace.shared.open(AgentSOP.promptsDir(model.library.root)) }

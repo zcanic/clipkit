@@ -634,7 +634,7 @@ enum AppTitle {
 struct Subs: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "字幕：每个割点块一份 subs/<块>.json（ASR 原文 / 日语校对 / 中文）",
-        subcommands: [SubsShow.self, SubsSet.self, SubsClear.self, SubsStatus.self, SubsPack.self, SubsReview.self, SubsNote.self, SubsNotes.self, SubsPlan.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
+        subcommands: [SubsShow.self, SubsSet.self, SubsClear.self, SubsStatus.self, SubsPack.self, SubsReview.self, SubsRegroup.self, SubsAlign.self, SubsRetime.self, SubsNote.self, SubsNotes.self, SubsPlan.self, SubsExport.self, SubsWave.self, SubsSpectro.self], defaultSubcommand: SubsShow.self)
 }
 
 struct SubsShow: ParsableCommand {
@@ -713,6 +713,10 @@ func subsDoc(_ s: StreamData, _ seg: CutSegment) throws -> SubtitleDoc {
     guard var d = SubtitleDoc.load(s.dir, block: seg.id) else {
         let d = SubtitleDoc.draft(stream: s, block: seg); try d.save(to: s.dir); return d
     }
+    if let r = try SubAlign.run(&d, stream: s, block: seg) {
+        try d.save(to: s.dir)
+        print("（\(seg.id) \(r.description)）\n")
+    }
     let n = d.adoptASR(from: s, block: seg)
     if n > 0 {
         try d.save(to: s.dir)
@@ -776,6 +780,11 @@ struct SubsStatus: ParsableCommand {
         var last = ""
         for r in rows {
             if r.stream != last { print("== \(r.stream)"); last = r.stream }
+            var drift = ""
+            if r.hasSubs, let s = try? lib.load(r.stream), let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == r.block }),
+               let d = SubtitleDoc.load(s.dir, block: r.block)?.drift(block: seg), d.outside + d.humanOutside > 0 {
+                drift = " · ⚠️ 块外 \(d.outside + d.humanOutside) 句（块挪过：打开这块时会自动对齐\(d.humanOutside > 0 ? "，其中 \(d.humanOutside) 句人写过的留着" : "")）"
+            }
             var body = r.hasSubs ? "\(r.total) 句 · 要翻 \(r.todo) · 待审 \(r.drafts) · 定稿 \(r.done)" : "还没有字幕（subs pack / show 时生成初稿）"
             if r.hasSubs, let s = try? lib.load(r.stream) {
                 let passes = Review.passes(s.dir, block: r.block)
@@ -785,11 +794,16 @@ struct SubsStatus: ParsableCommand {
                         let g = Review.progress(s.dir, block: r.block, pass: p, windows: w)
                         return "第\(p)轮 \(g.done)/\(g.total)" + (g.claimed > 0 ? "（\(g.claimed) 个在扫）" : "")
                     }.joined(separator: " ")
+                    switch Regroup.state(s.dir, block: r.block) {
+                    case (.done, _): body += " · 重组 ✓"
+                    case (.claimed, let who): body += " · 重组中（\(who ?? "?")）"
+                    case (.none, _): break
+                    }
                     let notes = Review.notes(s.dir, block: r.block)
                     if !notes.isEmpty { body += " · 笔记 \(notes.count)（问题 \(notes.filter { $0.kind == .issue }.count)）" }
                 }
             }
-            print("  \(r.block)\(r.enabled ? "" : "（不在成片）")  \(r.title.prefix(30))  \(body)")
+            print("  \(r.block)\(r.enabled ? "" : "（不在成片）")  \(r.title.prefix(30))  \(body)\(drift)")
         }
     }
 }
@@ -898,6 +912,150 @@ struct SubsReview: ParsableCommand {
         }
         print(Review.pack(stream: s, seg: seg, doc: doc, window: r, pass: pass, agent: agent, glossary: glossary(lib),
                           notes: Review.notes(s.dir, block: block), chatLimit: chat, command: clipkitPath(lib)))
+    }
+}
+
+struct SubsRegroup: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "regroup", abstract: """
+        翻完后重组断句：ASR 把一句话拆碎、两句挤一行时，按一屏读着自然重新分行（合并 / 在日语某处切开 / 中文在相邻行间挪）。--pack 看一段（带时长、空档、能精确切开的位置「｜」）；写回每行「来源<TAB>中文」，来源是 12、12-14、15@切点前的日语、15-16@…
+        """)
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument var block: String
+    @Argument(help: "重组文件；不给就读标准输入") var file: String?
+    @Flag(help: "只看一段，不写") var pack = false
+    @Option(help: "--pack 从第几句") var from = 1
+    @Option(help: "--pack 看多少句") var size = 60
+    @Flag(help: "只显示会怎么改，不写") var dryRun = false
+    @Flag(help: "认领这一块的重组（一块同时只能一个人：编号会变），然后出第一段") var claim = false
+    @Flag(help: "这一块重组做完了（subs status 里显示「重组 ✓」）") var done = false
+    @Option(help: "认领 / --done 时写的名字") var agent = "agent"
+    func run() throws {
+        let lib = common.library
+        let s = try lib.load(id)
+        guard let seg = Cut.load(from: s.dir)?.segments.first(where: { $0.id == block }) else { throw ValidationError("割点表里没有 \(block)") }
+        if done {
+            // 收尾：一闪而过的字幕伸进相邻空档（合并不了的独立短句）
+            if var d = SubtitleDoc.load(s.dir, block: block) {
+                let n = d.retime()
+                if n > 0 { try d.save(to: s.dir) }
+                print("\(block) 重组做完了" + (n > 0 ? "（\(n) 句一闪而过的延长到能读完）" : ""))
+            }
+            try Regroup.finish(s.dir, block: block, agent: agent)
+            return
+        }
+        if claim {
+            guard try Regroup.claim(s.dir, block: block, agent: agent) else {
+                let (st, who) = Regroup.state(s.dir, block: block)
+                print(st == .done ? "\(block) 已经重组过了（\(who ?? "?")），不用再做" : "\(block) 正在被「\(who ?? "?")」重组，别同时做")
+                return
+            }
+        }
+        var doc = try subsDoc(s, seg)
+        let transcript = s.transcript
+        let fragments: Regroup.Fragments = { c in transcript.filter { $0.start >= c.start - 0.01 && $0.start < c.end } }
+        func clean(_ t: String) -> String { t.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+        var sus = Regroup.suspects(doc)
+        func row(_ i: Int, _ c: SubCue, prev: SubCue?) -> String {
+            let gap = prev.map { String(format: "%.1f", c.start - $0.end) } ?? "-"
+            let state = c.isDraft ? "草稿" : (c.isTranslated ? "定稿" : "")
+            return "\(i + 1)\t\(TimeFormat.hms(c.start))\t\(String(format: "%.1f", c.duration))\t\(gap)\t\(clean(Regroup.marked(c, fragments: fragments(c))))\t\(clean(c.zh))\t\(state)\t\(sus[i + 1] ?? "")"
+        }
+        if pack || claim {
+            let a = max(1, from), b = min(doc.cues.count, a + size - 1)
+            guard a <= b else { print("\(block) 只有 \(doc.cues.count) 句"); return }
+            print("""
+                \(block) 重组 \(a)-\(b) / \(doc.cues.count)
+                列：编号 起点 时长(秒) 和上一句的空档(秒) 日语（「｜」= ASR 碎片边界，在这里切时间最准） 中文 状态 机检疑点
+                定稿 = 人写过 / 确认过的，不能动。机检只是提示：先看有疑点的行，但没标的也可能要改，标了的也可能不用改。
+                这一段机检疑点 \((a...b).filter { sus[$0] != nil }.count) 处；整块 \(sus.count) 处。
+
+                """)
+            for i in (a - 1)..<b { print(row(i, doc.cues[i], prev: i > 0 ? doc.cues[i - 1] : nil)) }
+            print("""
+
+                写回（只写要改的那几组，没问题的行不用写）：
+                \(clipkitPath(lib)) subs regroup \(id) \(block) --agent "\(agent)" <<'EOF'
+                12-13\t合成一条的中文
+                14@とか言って\t切点之前的中文
+                14\t切点之后的中文
+                EOF
+                \(b < doc.cues.count ? "下一段：\(clipkitPath(lib)) subs regroup \(id) \(block) --pack --from <写完后输出里给的编号；这段没改就是 \(b + 1)>" : "这是最后一段。")
+                整块做完：\(clipkitPath(lib)) subs regroup \(id) \(block) --agent "\(agent)" --done
+                """)
+            return
+        }
+        if !dryRun, case (.claimed, let who?) = Regroup.state(s.dir, block: block), who != agent {
+            throw ValidationError("\(block) 正在被「\(who)」重组，别同时改（编号会变）")
+        }
+        if !dryRun { _ = try? Regroup.claim(s.dir, block: block, agent: agent) }
+        let busy = Review.activeClaims(s.dir, block: block)
+        guard busy.isEmpty || dryRun else {
+            throw ValidationError("\(block) 还有人在翻 / 在扫（\(busy.joined(separator: " "))）：重组会改句子编号，等他们做完再来")
+        }
+        let text: String
+        if let file { text = try String(contentsOf: URL(fileURLWithPath: (file as NSString).expandingTildeInPath), encoding: .utf8) }
+        else { text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self) }
+        let before = doc
+        let lines: [Regroup.Line]
+        let r: Regroup.Result
+        do {
+            lines = try Regroup.parse(text)
+            guard !lines.isEmpty else { throw ValidationError("没读到「来源<TAB>中文」格式的行") }
+            r = try Regroup.apply(lines, to: &doc, fragments: fragments)
+        } catch let e as Regroup.Failure { throw ValidationError("没改：\(e.description)") }
+        sus = Regroup.suspects(doc)
+        if !dryRun {
+            try doc.save(to: s.dir)
+            try Review.remapNotes(s.dir, block: block, map: r.map)
+        }
+        let oldN = Set(lines.flatMap { Array($0.first...$0.last) }).count
+        print("\(dryRun ? "会把" : "把") \(oldN) 句重组成 \(r.touched.count) 条 · 这一块现在 \(doc.cues.count) 句（\(before.cues.count) → \(doc.cues.count)，后面的编号跟着变了\(dryRun ? "" : "，笔记的编号已经跟着换")）")
+        for n in r.touched { print("  " + row(n - 1, doc.cues[n - 1], prev: n > 1 ? doc.cues[n - 2] : nil)) }
+        if let last = r.touched.max(), last < doc.cues.count { print("接着往后看：\(clipkitPath(lib)) subs regroup \(id) \(block) --pack --from \(last + 1)") }
+        var issues = r.warnings
+        issues += Translation.lint(r.touched, doc: doc, glossary: glossary(lib))
+        if !issues.isEmpty {
+            print("自查：")
+            for i in issues { print("  - \(i)") }
+        }
+    }
+}
+
+struct SubsAlign: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "align", abstract: "让字幕跟上块（块挪过 / 拉长过以后）：离块 30 秒以外的草稿存档到 subs/<块>.outside-<时间>.json，块里有台词却没字幕的地方补初稿；人写过的不动。打开一块（subs show / pack / app）时也会自动做，这条用来一次查完整场")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument(help: "块；不给就是成片里所有块") var blocks: [String] = []
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let cut = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+        let segs = blocks.isEmpty ? cut.enabled : blocks.compactMap { b in cut.segments.first { $0.id == b } }
+        for seg in segs where SubtitleDoc.load(s.dir, block: seg.id) != nil {
+            let before = SubtitleDoc.load(s.dir, block: seg.id)!.cues.count
+            let d = try subsDoc(s, seg)
+            if d.cues.count == before, d.drift(block: seg).outside == 0 { print("\(seg.id) 对齐的") }
+            let h = d.drift(block: seg).humanOutside
+            if h > 0 { print("\(seg.id) 还有 \(h) 句人写过的在块外很远（没动，留给你看）") }
+        }
+    }
+}
+
+struct SubsRetime: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "retime", abstract: "一闪而过的字幕（不够 0.8 秒 + 每字 0.12 秒）伸进相邻空档，不压到别的句子；定稿句不动。重组 --done 时自动做")
+    @OptionGroup var common: Common
+    @Argument var id: String
+    @Argument(help: "块；不给就是成片里所有块") var blocks: [String] = []
+    func run() throws {
+        let s = try common.library.load(id)
+        guard let cut = Cut.load(from: s.dir) else { throw ValidationError("这场还没有割点表") }
+        for seg in blocks.isEmpty ? cut.enabled : blocks.compactMap({ b in cut.segments.first { $0.id == b } }) {
+            guard var d = SubtitleDoc.load(s.dir, block: seg.id) else { continue }
+            let n = d.retime()
+            if n > 0 { try d.save(to: s.dir) }
+            let left = d.cues.filter { $0.duration < 0.7 }.count
+            print("\(seg.id) 延长了 \(n) 句" + (left > 0 ? "，还有 \(left) 句不到 0.7 秒（前后都贴着别的句子）" : ""))
+        }
     }
 }
 
@@ -1223,7 +1381,7 @@ struct AlmaCommand: ParsableCommand {
     @OptionGroup var common: Common
     @Argument var id: String
     @Option(help: "只做这些块，逗号分隔；默认成片里所有块") var blocks: String?
-    @Option(help: "coordinator（统筹，完整流程）/ rescan（再扫一轮）/ translate / scan") var role = "coordinator"
+    @Option(help: "coordinator（统筹，完整流程）/ rescan（再扫一轮）/ translate / scan / regroup（重组断句，翻完扫完审完后，每块一个线程）") var role = "coordinator"
     @Option(help: "扫描的轮次（scan 用；rescan 默认是已扫的下一轮）") var pass: Int?
     @Option(help: "线程名（工人用，也是 --agent 名字）") var name: String?
     @Option(help: "扫几轮") var passes = 2
@@ -1242,7 +1400,7 @@ struct AlmaCommand: ParsableCommand {
         var p = AgentSOP.params(stream: s, cut: cut, blocks: want, clipkit: clipkitPath(lib), root: lib.root.path)
         p.passes = passes; p.scanners = scanners; p.workers = workers
         if let pass { p.pass = pass } else if r == .scan { p.pass = max(1, p.pass - 1) }
-        p.name = name ?? (r == .translate ? "\(id) 翻译" : r == .scan ? "\(id) 扫描 \(p.pass)" : "")
+        p.name = name ?? ""
         if print {
             let (title, prompt) = try AgentSOP.render(r, p)
             Swift.print("# \(title)\n\n\(prompt)")

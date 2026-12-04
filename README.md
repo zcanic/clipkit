@@ -185,13 +185,16 @@ $K subs plan <ID> [--blocks A,D] [--passes 2] [--scanners 2] | alma plan set --f
 - **翻译包**一次给全：块标题 / 备注 / 标记、`glossary.md`、前文 6 句（已译的，保持连贯）、要翻的句子（编号 · 时刻 · 日语 · 现有中文 · 状态：空 / 草稿 / 定稿）、后文 3 句、同时段弹幕（去重计数，多了均匀抽样，刷屏的梗优先）、写回命令。agent 不用再一条条跑 `window`。
 - **三步**：翻译（求全，拿不准的先写最可能的再记笔记）→ 滚窗扫描（求准，可以多轮、多个 agent 同时）→ 用户在 app 里审「待审」、看 `subs notes`。
 - **滚窗扫描**：窗口 30 句、相邻重叠 10 句（每句至少两个窗口看到，跨窗口的长句不漏）。扫描包比翻译包多了整场背景（标题、频道、简介、所在章节、评论里点到这段的高赞评论）、窗口前后各 80 句已译中文（看一致性）、机检、**之前几轮和别的 agent 的笔记**（挂在对应句子下）。认领用 O_EXCL 建 `subs/<块>.review/p<轮>_<起>-<止>.claim`，几个 agent 同时抢也只有一个拿到；30 分钟没 `--done` 放出来；笔记 `notes.jsonl` O_APPEND 追加。第 2 轮看第 1 轮的笔记，重点看「问题」解决没有。
+- **字幕跟着块走**（12-02 Potato Please 踩到：B 块从 4:52 挪到 0:26，字幕文件还是 4:52 那段，套 ASR 只换块里已有的句子、块里一句没有就什么也不补，B E F G 整块和 A C D 一半翻到了别的时段）：现在每次打开一块（app、`subs show/pack/regroup`）都自动对齐（`SubAlign`，幂等）：离块 30 秒以外的草稿 / 没动过的句子存档到 `subs/<块>.outside-<时间>.json`（不删），块里有台词却没字幕的地方补初稿；人写过的不动（`subs status` 标「⚠️ 块外」）。只挪走句子的块按句子 id 换笔记编号接着用；新增多的块旧扫描记录归档、要重新翻扫重组。`subs align <ID>` 一次查完整场，统筹第 0 步先跑它。app 里对齐可 ⌘Z（存档文件留着）。
+- **一闪而过 / 碎行**（12-02）：初稿从 ASR 接句子时，前后有一边只有一两个字（「なん / て」「六 / 万だ」）间隔 1.5 秒内也接上（原来只接 0.6 秒内的），翻译前就少很多碎行。重组合不了的独立短句由 `subs retime`（重组 `--done` 时自动跑）伸进相邻空档。还没做：字幕挂太久（ASR 把停顿算进时长，E、F 有挂 20 秒的），要按音量收尾。
+- **重组断句**（翻完扫完审完后，统筹每块开 1 个 Alma 重组工人；DeepSeek 实测可用）：`subs regroup <ID> <块> --claim --agent 名字` 认领整块（一块只能一个人）并出第一段，`--pack --from N` 看后面（时长、空档、「｜」ASR 碎片边界、机检疑点）；写回 `12-14<TAB>中文` 合并、`15@日语片段<TAB>中文` + `15<TAB>中文` 在碎片处切开（时间取碎片边界，落在碎片中间按字数比例）。编号会变，笔记跟着换；有人在翻 / 扫 / 重组这一块时拒绝；做完 `--done`，`subs status` 显示「重组 ✓」。提示词 `clipkit alma <ID> --role regroup --print`。
 - **联网查证**：专有名词（人名、游戏里的东西、梗、歌名）上网查，记「查证」笔记带来源，固定译法进 glossary.md。Alma 用 web-search / web-fetch 技能，Claude Code 用 WebSearch。
 - **标点**：不用逗号，句中停顿用空格；句尾不加句号（自查会标出逗号和句号）。
 - **底稿来源**：字幕初稿在有 ASR 的时段用 ASR，没有的用 YouTube 自动字幕。翻译包 / 扫描包里 YouTube 来源的句子状态后面带「·YT」，包头提醒 agent 别全信日语。后来跑了 ASR：app 打开那一块、或 clipkit 读这一块（`subs show/pack/review`）时，ASR 覆盖的时段里**没人动过的句子和只有 agent 草稿的句子**换成 ASR（机器草稿作废、要重翻），人改过 / 确认过的不碰；编号变了，旧的扫描记录挪到 `subs/<块>.review.before-asr-<时间>`。11-28：8EqvMGx7kWI 的 D、B 和 McUkLff3U8U 全场原来大多是 YouTube 字幕，补跑 ASR 后换掉（D 上 Alma 写的 37 句草稿随之作废）。
 - **术语表** `glossary.md`：一行「日语 → 中文（说明）」，日语几种写法用 ／ 分隔，可接受的中文用 、分隔。翻译包整份带上，自查按它核对。agent 遇到新的固定译法会加在末尾，审稿时看一眼。
-- **标准流程（SOP）入口**：提示词模板在 `.claude/skills/clip-translate/prompts/`（`coordinator` 统筹 / `translate-worker` / `scan-worker` / `rescan`，`{{ID}}` `{{BLOCKS}}` 之类的空由 clipkit 填），改流程就改这几个文件。
+- **标准流程（SOP）入口**：提示词模板在 `.claude/skills/clip-translate/prompts/`（`coordinator` 统筹 / `rescan` 再扫一轮 / `translate-worker` / `scan-worker` / `regroup`，`{{ID}}` `{{BLOCKS}}` 之类的空由 clipkit 填）。各角色共用的话放在 `_rules.md`（规矩）、`_style.md`（中文规范）、`_coordination.md`（竞态死锁、断线续跑），模板里写 `{{> rules}}` 引用，改一处全变。每个模板同一个结构：身份和范围 → 做法（命令）→ 怎么判断 → 共用片段 → 做完回复什么。统筹先 `subs status` 看做到哪了，做完的阶段跳过，所以断了可以直接重开。
   - app：剪辑页块头 ✦ 菜单 →「交给 Alma：翻译这一块 / 整场 / 再扫一轮」「复制提示词」「编辑提示词模板」。
-  - 命令行：`$K alma <ID> [--blocks A,D]`（开统筹线程：开 3 个翻译工人 → 每轮 2 个扫描工人扫 2 轮 → 审校 → 汇报）；`--role translate|scan|rescan` 开单个工人，`--print` 只看提示词。不用 `alma plan`（计划绑线程，工人领不到）。
+  - 命令行：`$K alma <ID> [--blocks A,D]`（开统筹线程：开 3 个翻译工人 → 每轮 2 个扫描工人扫 2 轮 → 审校 → 每块 1 个重组工人 → 汇报）；`--role translate|scan|rescan|regroup` 开单个工人，`--print` 只看提示词。不用 `alma plan`（计划绑线程，工人领不到）。
   - 翻译工人之间靠 `subs pack <ID> <块> --claim --agent 名字` 互斥认领分段，翻完 `--done 起-止`（记在 `<块>.review/p0_*`）。
 - **Alma**（alma.now）：项目「ClipKit」指向这个目录（`alma project list`）；默认模型走本机 magpie 网关（`magpie:group/ds-free`，DeepSeek）。在 Alma 里说「翻译 8EqvMGx7kWI 的 D 块」就会用这个技能。命令行开一个线程：`alma thread spawn --project <项目ID> "翻译 D" "用 clip-translate 技能……"`，`alma thread wait <线程ID>` 等它做完。
 - 11-28 实测（8EqvMGx7kWI D，39 句，DeepSeek）：8 秒写完 37 句草稿（2 句单字语气留空），自己列了拿不准的 4 句（ASR 糊掉的、「トル」），往术语表加了 3 条。但 17 句句尾带句号、一句和自己加的术语表冲突——加了自查之后让它再过一遍，第二轮干净。弱一点的模型读规范容易忘，靠写回时的自查兜住。

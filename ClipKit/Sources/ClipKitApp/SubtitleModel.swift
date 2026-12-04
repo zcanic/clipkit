@@ -42,6 +42,10 @@ final class SubtitleEditor {
     private var undoStack: [SubtitleDoc] = []
     private var redoStack: [SubtitleDoc] = []
     private var timeObserver: Any?
+    /// 拖动时的「追着跳」：同一时间只发一次精确 seek，跳完再跳到最新的位置。
+    /// 每帧都发 seek 会把前一个取消掉，长距离拖时 AVPlayer 一直在找关键帧，声音和画面就停了
+    private var seeking = false
+    private var pendingSeek: Seconds?
     private var stopAt: Seconds?
     private(set) weak var app: AppModel?
 
@@ -173,6 +177,7 @@ final class SubtitleEditor {
         timeObserver = nil
         player?.pause()
         playing = false; stopAt = nil
+        seeking = false; pendingSeek = nil
         player = p
         if lastWidth > 0 { spectroKey = ""; requestSpectrogram(width: lastWidth) }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
@@ -203,9 +208,24 @@ final class SubtitleEditor {
 
     func seek(_ t: Seconds) {
         time = t
-        guard let p = player, let m = media else { return }
-        p.seek(to: CMTime(seconds: max(0, t - m.fileStart), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         if t < viewStart || t > viewStart + viewSpan { viewStart = max(0, t - viewSpan * 0.2) }
+        guard player != nil, media != nil else { return }
+        if seeking { pendingSeek = t; return }
+        startSeek(t)
+    }
+
+    private func startSeek(_ t: Seconds) {
+        guard let p = player, let m = media else { seeking = false; return }
+        // 本地素材只有块前后几秒：拖到素材外面就停在边上（不然播放器跑到文件尾，没声音也不再走）
+        var local = max(0, t - m.fileStart)
+        if let d = p.currentItem?.duration.seconds, d.isFinite, d > 0 { local = min(local, max(0, d - 0.05)) }
+        seeking = true
+        p.seek(to: CMTime(seconds: local, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if let next = self.pendingSeek { self.pendingSeek = nil; self.startSeek(next) } else { self.seeking = false }
+            }
+        }
     }
 
     func pause() { player?.pause(); playing = false; stopAt = nil }
@@ -393,9 +413,16 @@ final class SubtitleEditor {
         focusZH = true
     }
 
-    /// 初稿之后又跑了 ASR：没校对、没翻译的句子换成 ASR 的；动过的不碰。可撤销。
+    /// 打开 / 块的范围变了：先让字幕跟上块（块外的草稿存档、块里没字幕的地方补初稿），再看有没有新 ASR 可换。都可撤销。
     func adoptASR() {
-        guard let s = app?.loaded, let seg = block, doc?.streamID == s.data.id, !s.data.asrCoverage.isEmpty else { return }
+        guard let s = app?.loaded, let seg = block, doc?.streamID == s.data.id else { return }
+        var report: SubAlign.Report?
+        edit { report = try? SubAlign.run(&$0, stream: s.data, block: seg) }
+        if let report {
+            if let sel = selected, doc?.cues.contains(where: { $0.id == sel }) != true { selected = doc?.cues.first?.id }
+            message = report.description + "（⌘Z 撤销）"
+        }
+        guard !s.data.asrCoverage.isEmpty else { return }
         var n = 0
         edit { n = $0.adoptASR(from: s.data, block: seg) }
         if n > 0 {

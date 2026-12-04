@@ -33,7 +33,7 @@ public enum Translation {
             let todo = doc.cues.filter { !$0.isTranslated && !$0.japanese.trimmingCharacters(in: .whitespaces).isEmpty }.count
             let drafts = doc.drafts
             return BlockStatus(stream: stream.id, block: seg.id, title: seg.title, enabled: on.contains(seg.id), hasSubs: true,
-                               total: doc.cues.count, todo: todo, drafts: drafts, done: doc.cues.filter(\.isTranslated).count - drafts)
+                               total: doc.cues.count, todo: todo, drafts: drafts, done: doc.cues.filter { $0.isTranslated && !$0.isDraft }.count)
         }
     }
 

@@ -12,6 +12,8 @@ public enum AgentSOP {
         case translate
         /// 扫描工人：循环认领窗口、挑错、查证、记笔记
         case scan
+        /// 重组断句（翻完、扫完、审完以后；每块一个工人，块之间可以并行）
+        case regroup
 
         var file: String {
             switch self {
@@ -19,6 +21,7 @@ public enum AgentSOP {
             case .rescan: "rescan.md"
             case .translate: "translate-worker.md"
             case .scan: "scan-worker.md"
+            case .regroup: "regroup.md"
             }
         }
     }
@@ -68,13 +71,21 @@ public enum AgentSOP {
     /// 填好的提示词和线程标题
     public static func render(_ role: Role, _ p: Params) throws -> (title: String, prompt: String) {
         let url = promptsDir(URL(fileURLWithPath: p.root)).appendingPathComponent(role.file)
-        guard let tpl = try? String(contentsOf: url, encoding: .utf8) else { throw Failure.noTemplate(url.path) }
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { throw Failure.noTemplate(url.path) }
+        // 共用片段：模板里写 {{> rules}}，换成同目录 _rules.md 的内容（规矩、竞态这些各角色一样的话只写一份）
+        var tpl = raw
+        while let r = tpl.range(of: #"\{\{> *([a-z-]+) *\}\}"#, options: .regularExpression) {
+            let name = tpl[r].dropFirst(3).dropLast(2).trimmingCharacters(in: .whitespaces)
+            let part = url.deletingLastPathComponent().appendingPathComponent("_\(name).md")
+            guard let body = try? String(contentsOf: part, encoding: .utf8) else { throw Failure.noTemplate(part.path) }
+            tpl.replaceSubrange(r, with: body.trimmingCharacters(in: .newlines))
+        }
         let blocks = p.blocks.joined(separator: " ")
         let vars: [String: String] = [
             "ID": p.streamID, "TITLE": p.title, "BLOCKS": blocks, "LINES": "\(p.lines)",
             "BLOCK_ARGS": p.someBlocks ? "--blocks \(p.blocks.joined(separator: ","))" : "",
             "PASSES": "\(p.passes)", "SCANNERS": "\(p.scanners)", "WORKERS": "\(p.workers)", "PASS": "\(p.pass)",
-            "NAME": p.name, "CLIPKIT": p.clipkit, "ROOT": p.root, "PROJECT": p.project,
+            "NAME": p.name.isEmpty ? defaultName(role, p) : p.name, "CLIPKIT": p.clipkit, "ROOT": p.root, "PROJECT": p.project,
         ]
         var out = tpl
         for (k, v) in vars { out = out.replacingOccurrences(of: "{{\(k)}}", with: v) }
@@ -86,9 +97,21 @@ public enum AgentSOP {
         switch role {
         case .coordinator: title = "翻译 \(p.streamID)\(scope)「\(short)」"
         case .rescan: title = "再扫第 \(p.pass) 轮 \(p.streamID)\(scope)"
+        case .regroup: title = "重组断句 \(p.streamID)\(scope)"
         case .translate, .scan: title = p.name.isEmpty ? "\(role == .translate ? "翻译" : "扫描") \(p.streamID)\(scope)" : p.name
         }
         return (title, out)
+    }
+
+    /// 工人没给名字时的名字（也是写笔记、认领用的 --agent）
+    static func defaultName(_ role: Role, _ p: Params) -> String {
+        let scope = p.someBlocks ? " " + p.blocks.joined(separator: ",") : ""
+        switch role {
+        case .translate: return "\(p.streamID) 翻译"
+        case .scan: return "\(p.streamID) 扫描 \(p.pass)"
+        case .regroup: return "\(p.streamID) 重组\(scope)"
+        case .coordinator, .rescan: return "\(p.streamID) 统筹"
+        }
     }
 
     // MARK: Alma
